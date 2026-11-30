@@ -26,14 +26,14 @@ git clone https://github.com/VeraPancaldiLab/multideconv_paper
 
 If you would like to reproduce the analysis done here, we invite you to use our provided r-environment. Setting it up will install all the neccessary packages, along with their specific versions in an isolated environment.
 
-For this, open the project `multideconv_paper.Rproj` inside the scripts/ folder and in the R console run:
+For this, open the project `multideconv_paper.Rproj` in the root folder of the repository (or start R from the root folder; the environment is activated automatically) and in the R console run:
 
 ```r
-# To activate the R environment (if you are using it for the first time)
-renv::activate()
-# To download and install all the require libraries and packages (if you are using it for the first time)
+# To download and install all the required libraries and packages (if you are using it for the first time)
 renv::restore() 
 ```
+
+This requires R 4.3.3 (Bioconductor 3.18). Some packages are installed from GitHub, so setting a `GITHUB_PAT` is recommended to avoid API rate limits. The single-cell method Autogenes runs in Python; omnideconv sets up its own miniconda environment (`r-omnideconv`) the first time it is used.
 
 Once all packages have been installed, you can start testing the scripts but be sure to still be inside the .Rproj!
 

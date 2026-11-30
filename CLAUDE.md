@@ -10,14 +10,24 @@ Paper: https://doi.org/10.1101/2025.04.29.651220
 
 ## Environment Setup
 
-This project uses `renv` for R package management (R 4.3.1, Bioconductor 3.18).
+This project uses `renv` for R package management (**R 4.3.3**, Bioconductor 3.18). The renv project lives at the **repository root**: `renv.lock`, `renv/` and `.Rprofile` (which auto-activates renv) are all there. There is no renv setup inside `scripts/`.
+
+R 4.3.3 is required because the pinned `CellTFusion` declares `R (>= 4.3.3)`. On this machine R versions are managed with `rig` (default is 4.3.1); run this project with `/opt/R/4.3.3/bin/R` (or `rig default 4.3.3`, or select 4.3.3 in RStudio).
+
+Open `multideconv_paper.Rproj` (root) or start R from the root directory, then run once:
 
 ```r
-renv::activate()   # Activate isolated R environment
 renv::restore()    # Install all locked package versions (first time only)
 ```
 
-Open `scripts/multideconv_paper.Rproj` in RStudio. Scripts are knitted as R Markdown files — there is no CLI build step.
+- Snapshot type is `implicit`: `renv::snapshot()` scans every `.R`/`.Rmd`/`.qmd` file in the project (including `scripts/`) and records only packages that are used, plus their dependencies.
+- `_dependencies.R` (root, never sourced) lists packages that the lab packages load only at runtime via `Suggests` (deconvolution methods such as DWLS, DeconRNASeq, BayesPrism, MuSiC, SCDC; caret engines used by pipeML such as randomForest, C50, xgboost). Without it the implicit snapshot would drop them. Add to it when a script starts using another optional method/algorithm.
+- After adding a new `library()`/`require()`/`pkg::` call to a script, install the package with `renv::install()` and run `renv::snapshot()`; `renv::status()` should report no issues.
+- Lab packages (`multideconv`, `pipeML`, `CellTFusion`) are pinned to specific GitHub commits of `VeraPancaldiLab/*` in `renv.lock`. To update one, `renv::install("VeraPancaldiLab/<pkg>")` then `renv::snapshot()`.
+- GitHub installs need a `GITHUB_PAT` to avoid API rate limits.
+- Autogenes (a default single-cell method) runs in Python: omnideconv creates an `r-omnideconv` miniconda environment via reticulate on first use; this is outside renv.
+
+Scripts are knitted as R Markdown/Quarto files — there is no CLI build step.
 
 ## Repository Structure
 
