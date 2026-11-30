@@ -1,0 +1,197 @@
+---
+title: "SHAP values — combined melanoma cohort"
+author: "Marcelo Hurtado"
+date: "2025-04-24"
+format: html
+---
+
+Set up environment
+```{r setup, include=FALSE}
+here::i_am("scripts/SHAP_values.qmd")
+knitr::opts_knit$set(root.dir = here::here())
+library(multideconv)
+require(dplyr)
+require(doParallel)
+require(fastshap)
+require(shapviz)
+library(pipeML)
+require(caret)
+set.seed(123)
+```
+
+Load input 
+```{r}
+lnames <- load("~/Documents/CellTFusion_paper/input/Melanoma/Input/dataInput_Melanoma.RData")
+```
+
+Load deconvolution 
+```{r}
+deconv <- read.csv("output/Deconvolution_Melanoma.csv", row.names = 1)
+target  <- factor(ifelse(traitData$Response == "NR", "NR", "R"), levels = c("R", "NR"))
+```
+
+ML — Subgroups on the combined cohort 
+```{r}
+model_file <- "output/ML_model_Subgroups_combined.rds"
+
+if (file.exists(model_file)) {
+  message("Loading cached model.")
+  res <- readRDS(model_file)
+} else {
+  res <- compute_features.training.ML(
+    features_train                 = deconv,
+    target_var                     = target,
+    task_type                      = "classification",
+    trait.positive                 = "R",
+    metric                         = "AUROC",
+    k_folds                        = 5,
+    n_rep                          = 5,
+    LODO                           = TRUE,
+    ncores                         = 4,
+    batch_var                      = traitData$Cohort,
+    file_name                      = "ML_Subgroups_combined",
+    return                         = TRUE,
+    fold_construction_fun          = prepare_multideconv_folds,
+    fold_construction_args_tunable = NULL
+  )
+  saveRDS(res, file = model_file)
+}
+```
+
+Compute SHAP values
+```{r}
+shap_file <- "output/SHAP_Subgroups_combined.rds"
+
+df_shap <- res$Model$trainingData %>%
+  dplyr::rename(target = .outcome)
+
+if (file.exists(shap_file)) {
+  message("Loading cached SHAP values.")
+  shap_res <- readRDS(shap_file)
+} else {
+  shap_res <- compute_shap_values(
+    model_trained  = res$Model,
+    data_train     = df_shap,
+    task_type      = "classification",
+    target_col     = "target",
+    trait.positive = "yes",
+    n_cores        = 4,
+    file.name      = "SHAP_Subgroups_combined"
+  )
+  saveRDS(shap_res, file = shap_file)
+}
+```
+
+SHAP plots — bar importance
+```{r}
+common_cols <- intersect(colnames(shap_res), setdiff(colnames(df_shap), "target"))
+shap_mat   <- as.matrix(shap_res[, common_cols])
+shap_mat   <- shap_mat[, colSums(is.na(shap_mat)) == 0]
+X_shap     <- df_shap[rownames(shap_res), colnames(shap_mat)]
+sv <- shapviz::shapviz(shap_mat, X = X_shap)
+
+pdf("Results/SHAP_bar_Subgroups_combined.pdf", width = 8, height = 6)
+print(shapviz::sv_importance(sv, kind = "bar") +
+  ggplot2::ggtitle("SHAP Importance - combined cohort"))
+dev.off()
+```
+
+SHAP plots — beeswarm
+```{r}
+pdf("Results/SHAP_beeswarm_Subgroups_combined.pdf", width = 8, height = 10)
+print(shapviz::sv_importance(sv, kind = "beeswarm", max_display = 30) +
+  ggplot2::ggtitle("SHAP Beeswarm - combined cohort"))
+dev.off()
+```
+
+SHAP scatter + smooth per cell type
+```{r}
+plot_shap_scatter <- function(cell_type, shap_mat, X_shap) {
+  target_feats <- grep(cell_type, colnames(shap_mat), value = TRUE)
+
+  if (length(target_feats) == 0)
+    stop("No features found for cell type: ", cell_type)
+
+  # Spearman r per feature for facet label
+  cors <- sapply(target_feats, function(f) {
+    cor(X_shap[, f], shap_mat[, f], method = "spearman", use = "complete.obs")
+  })
+  names(cors) <- target_feats
+
+  # Wrap long feature names (replace _ with space so strwrap can break) then append r
+  wrap_name <- function(x, width = 22)
+    paste(strwrap(gsub("_", " ", x), width = width), collapse = "\n")
+
+  plot_df <- do.call(rbind, lapply(target_feats, function(f) {
+    data.frame(
+      Feature = sprintf("%s\nr = %.2f", wrap_name(f), cors[f]),
+      x       = X_shap[, f],
+      SHAP    = shap_mat[, f],
+      stringsAsFactors = FALSE
+    )
+  }))
+
+  # Order facets by absolute Spearman r (strongest first)
+  ord          <- names(sort(abs(cors), decreasing = TRUE))
+  facet_levels <- sprintf("%s\nr = %.2f", sapply(ord, wrap_name), cors[ord])
+  plot_df$Feature <- factor(plot_df$Feature, levels = facet_levels)
+
+  ggplot2::ggplot(plot_df, ggplot2::aes(x = x, y = SHAP)) +
+    ggplot2::geom_hline(yintercept = 0, color = "grey70", linewidth = 0.4) +
+    ggplot2::geom_point(color = "#4393c3", size = 1, alpha = 0.55, shape = 16) +
+    ggplot2::geom_smooth(method = "lm", se = TRUE,
+                         color = "#d6604d", fill = "#f4a582",
+                         linewidth = 0.9, alpha = 0.25) +
+    ggplot2::facet_wrap(~ Feature, scales = "free") +
+    ggplot2::labs(
+      x     = "Deconvolution estimate",
+      y     = "SHAP value",
+      title = cell_type
+    ) +
+    ggplot2::theme_bw(base_size = 11) +
+    ggplot2::theme(
+      plot.title       = ggplot2::element_text(face = "bold", size = 13, hjust = 0.5),
+      strip.background = ggplot2::element_rect(fill = "grey95", color = "grey80"),
+      strip.text       = ggplot2::element_text(size = 8, lineheight = 1.0,
+                                               margin = ggplot2::margin(2, 2, 2, 2)),
+      axis.title       = ggplot2::element_text(size = 10),
+      axis.text        = ggplot2::element_text(size = 8, color = "grey30"),
+      panel.grid.major = ggplot2::element_line(color = "grey92", linewidth = 0.3),
+      panel.grid.minor = ggplot2::element_blank(),
+      panel.border     = ggplot2::element_rect(color = "grey80")
+    )
+}
+```
+
+SHAP scatter — call for a specific cell type
+```{r}
+cell_type_to_plot <- "Dendritic.cells"
+
+p <- plot_shap_scatter(cell_type_to_plot, shap_mat, X_shap)
+print(p)
+
+n_feats <- length(grep(cell_type_to_plot, colnames(shap_mat)))
+n_cols  <- ceiling(sqrt(n_feats))
+n_rows  <- ceiling(n_feats / n_cols)
+pdf(paste0("Results/SHAP_scatter_", gsub(" ", "_", cell_type_to_plot), ".pdf"),
+    width = 10, height = 4)
+print(p)
+dev.off()
+```
+
+Pathway activity computation
+```{r}
+library(CellTFusion)
+universe = read.csv("output/Pathways_collection_PROGENy.csv", row.names = 1)
+pathways = compute.pathway.activity(counts, paths = universe, file.name = "Melanoma")
+```
+
+Subgroups characterization
+```{r}
+compute.subgroup.pathways(res$Custom_output, pathways,
+                          pval = 0.05, file_name = "Melanoma")
+```
+
+
+
+

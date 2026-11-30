@@ -5,55 +5,48 @@ date: "2025-11-18"
 output: html_document
 ---
 
+```{r setup, include=FALSE}
+here::i_am("scripts/Deconvolution_dictionary.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
+```
+
 Load library
 ```{r}
+library(dplyr)
 library(multideconv)
 ```
 
-Load deconvolution input
+Load subgroups
 ```{r}
-load("../output/Subgroups_Gide.RData")
-counts.norm = read.delim("../input/Gide_log2TPM.txt", row.names = 1)
-colnames(counts.norm) = stringr::str_replace(colnames(counts.norm), "X", "")
-deconv = read.csv("../output/Deconvolution_Gide.csv", row.names = 1)
-rownames(deconv) = stringr::str_replace(rownames(deconv), "X", "")
+load("output/PBMC_validation/finotello_tpm.RData")
+counts.log.TPM = log2(finotello_tpm + 1)
+load("output/PBMC_validation/subgroups_finotello.RData")
 ```
 
-Apply subgroupping and dictionary
+Align sample names to GSM IDs used in subgroups_finotello
 ```{r}
-pathways = CellTFusion::compute.pathway.activity(counts.norm)[[1]]
-deconv_subgroups_dict = deconvolution_dictionary(subgroups, pathways)
+gsm_map <- c(
+  pbmc_1 = "GSM2871599", pbmc_2_merged_1.fastq = "GSM2871600",
+  pbmc_4 = "GSM2871601", pbmc_5_merged_1.fastq = "GSM2871602",
+  pbmc_6_merged_1.fastq = "GSM2871603", pbmc_7_merged_1.fastq = "GSM2871604",
+  pbmc_9_merged_1.fastq = "GSM2871605", pbmc_10 = "GSM2871606",
+  pbmc_12_merged_1.fastq = "GSM2871607"
+)
+colnames(counts.log.TPM) <- gsm_map[colnames(counts.log.TPM)]
 ```
 
-Heatmap macrophages
+Pathway activity computation
 ```{r}
-celltype = "Monocytes"
-library(ComplexHeatmap)
-cells = subgroups$`Deconvolution subgroups per cell types`[[celltype]]
-ht1 = ComplexHeatmap::Heatmap(t(scale(cells)), 
-        border = T, column_gap = unit(8, "mm"), 
-        name = "Deconvolution", clustering_method_rows = "ward.D2", 
-        column_dend_height = unit(5, "cm"), row_dend_width = unit(5, "cm"), 
-        column_dend_reorder = T, row_dend_reorder = F,
-        show_row_names = T, show_column_names = F,
-        show_heatmap_legend = T, 
-        row_names_gp = gpar(fontsize = 8), 
-        column_names_gp = gpar(fontsize =8), 
-        width = unit(8, "cm"), height = unit(5, "cm"),
-        heatmap_legend_param = list(labels_gp = gpar(fontsize = 12), legend_width = unit(12, "cm"), 
-                                    legend_heigh = unit(12, "cm"), title_gp = gpar(fontsize = 12)))
-draw(ht1, show_heatmap_legend = T, heatmap_legend_side = "left", annotation_legend_side = 'left')
-
-#Pathways - cells
-CellTFusion::compute.modules.relationship(cells, pathways,file_name = celltype, height = 6, width = 12, par_mar = c(4, 25, 5, 3), pval = 0.05)
+library(CellTFusion)
+universe = read.csv("output/Pathways_collection_PROGENy.csv", row.names = 1)
+pathways = compute.pathway.activity(counts.log.TPM, paths = universe)
 ```
 
-Subgroups composition
+Subgroups characterization
 ```{r}
-cat("Composition Monocytes_Subgroup.1.Iteration.2: \n")
-subgroups[["Deconvolution subgroups composition"]][["Monocytes"]][["Monocytes_Subgroup.1.Iteration.2"]]
-subgroups[["Deconvolution subgroups composition"]][["Monocytes"]][["Monocytes_Subgroup.4.Iteration.1"]]
-cat("Composition Monocytes_Subgroup.2.Iteration.1: \n")
-subgroups[["Deconvolution subgroups composition"]][["Monocytes"]][["Monocytes_Subgroup.2.Iteration.1"]]
+compute.subgroup.pathways(subgroups_finotello, pathways, pval = 0.05)
 ```
+
+
+
 

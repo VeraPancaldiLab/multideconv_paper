@@ -45,6 +45,15 @@ Make sure to run `renv::deactivate()` when finishing, to avoid conflicts wheneve
 
 For more information about how R-environments work, visit the main page of the tool [renv](https://rstudio.github.io/renv/articles/renv.html).
 
+## CIBERSORTx credentials
+
+Scripts that run CIBERSORTx read your account from environment variables. Request a token at https://cibersortx.stanford.edu and add these lines to `~/.Renviron` (never commit them), then restart R:
+
+```
+CBSX_EMAIL=your_email
+CBSX_TOKEN=your_token
+```
+
 ## R package
 
 The multideconv R package and tutorials can be found at: https://github.com/VeraPancaldiLab/multideconv

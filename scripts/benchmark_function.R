@@ -75,7 +75,7 @@ benchmarking_deconvolution = function(deconvolution, groundtruth, include_combin
     ###Scatter plots
     if(scatter == T){
       if(ncol(deconv)!=0){
-        pdf(paste0("Scatter_plots_", colnames(ground), "_", file_name))
+        pdf(paste0("Results/Scatter_plots_", colnames(ground), "_", file_name, ".pdf"))
         scatter_plots(deconv, ground, corr_type)
         dev.off()
       }
@@ -90,7 +90,7 @@ benchmarking_deconvolution = function(deconvolution, groundtruth, include_combin
         corr_matrix[i,j] = NA
       }else{
         if(length(idx)>1){
-          idx = which.max(x$r[idx])
+          idx = idx[which.max(x$r[idx])] #Position in x, not within the matched subset
         }
         corr_matrix[i,j] = x$r[idx]
       }
@@ -134,7 +134,8 @@ benchmarking_deconvolution = function(deconvolution, groundtruth, include_combin
     scale_y_discrete(expand=c(0,0)) +
     ggpubr::rotate_x_text(angle = 45) + theme(axis.text.x=ggtext::element_markdown()) + theme(axis.text.y=ggtext::element_markdown())
   
-  pdf(paste0("Benchmark_plot_", file_name), width = width, height = height)
+  dir.create("Results", showWarnings = FALSE)
+  pdf(paste0("Results/Benchmark_plot_", file_name, ".pdf"), width = width, height = height)
   print(g)
   dev.off()
   

@@ -7,20 +7,28 @@ output: html_document
 
 Set up environment
 ```{r setup, include=FALSE}
+here::i_am("scripts/Metacells_Vanderbilt.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
 require(Seurat)
+require(SeuratObject)
+require(SeuratDisk)
 require(multideconv)
+require(dplyr)
 set.seed(123) #For reproducibility
 ```
 
 Load input
 ```{r}
-single.cell.data = readRDS("~/Single_cell_object.rds")
+single.cell.data = LoadH5Seurat("~/Downloads/Vanderbilt_scRNA/all_samples.h5seurat",  assays = "RNA")
 single.cell.data@meta.data$sample = paste0("Sample_", single.cell.data@meta.data$sample)
+DimPlot(single.cell.data, reduction="umap", label = T, group.by = "scorect")
+DimPlot(single.cell.data, reduction="umap", label = T, group.by = "annotated_ct_higher")
+DimPlot(single.cell.data, reduction="umap", label = T, group.by = "annotated_ct")
 ```
 
 Create metacells
 ```{r}
-metacells = multideconv::create_metacells(single.cell.data, "annotated_ct", "sample", exclude_cells = NULL, min_cells = 100, k = 30, max_shared = 15, n_workers = 4)
+metacells = multideconv::create_metacells(single.cell.data, "annotated_ct", "sample", exclude_cells = NULL, min_cells = 100, k = 15, max_shared = 10, n_workers = 4)
 ```
 
 Rename cells to match nomenclature (avoid spaces!)
@@ -46,6 +54,7 @@ Analize metacells
 ```{r}
 metacells = Seurat::CreateSeuratObject(metacells$Counts, meta.data = metacells$Metadata)
 metacells <- FindVariableFeatures(object = metacells)
+metacells = NormalizeData(metacells)
 metacells <- ScaleData(metacells)
 metacells <- RunPCA(metacells, features = VariableFeatures(object = metacells))
 ElbowPlot(metacells) #determine dimensionality of data
@@ -73,6 +82,6 @@ names(cell_type_hvg) <- cell_types
 
 Save metacells 
 ```{r}
-save(metacells, cell_type_hvg, file = "Metacells_Vanderbilt.RData")
+save(metacells, cell_type_hvg, file = "output/Metacells_Vanderbilt.RData")
 ```
 

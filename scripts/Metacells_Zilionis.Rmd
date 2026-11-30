@@ -5,28 +5,36 @@ date: "2025-05-09"
 output: html_document
 ---
 
+```{r setup, include=FALSE}
+here::i_am("scripts/Metacells_Zilionis.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
+```
+
 Load libraries
 ```{r}
-library(multideconv)
-library(Seurat)
-library(dplyr)
+require(Seurat)
+require(SeuratObject)
+require(SeuratDisk)
+require(multideconv)
+require(dplyr)
+set.seed(123) #For reproducibility
 ```
 
 Load object
 ```{r}
 load("~/Downloads/Zilionis_scRNA/Zilionis_scRNAseq.RData")
+DimPlot(seurat_object, reduction="umap", label = T, group.by = "Most.likely.LM22.cell.type")
 ```
 
 Create metacells
 ```{r}
 metacells = multideconv::create_metacells(seurat_object, 
-                                          labels_column = "new_annotation", 
+                                          labels_column = "Most.likely.LM22.cell.type", 
                                           samples_column = "Patient", 
-                                          min_cells = 50, 
-                                          k = 30, 
-                                          max_shared = 15, 
-                                          n_workers = 5, 
-                                          min_meta = 10)
+                                          min_cells = 30, 
+                                          k = 10, 
+                                          max_shared = 5, 
+                                          n_workers = 4)
 ```
 
 Analize metacells
@@ -40,24 +48,34 @@ metacells = FindNeighbors(metacells, dims = 1:20)
 metacells = FindClusters(metacells, resolution = 1)
 metacells <- RunUMAP(metacells, dims = 1:10)
 
-DimPlot(metacells, reduction="umap", label = T, group.by = "new_annotation")
+DimPlot(metacells, reduction="umap", label = T, group.by = "Most.likely.LM22.cell.type")
 ```
 
 Rename cells to match nomenclature (avoid spaces!)
 ```{r}
 metacells@meta.data <- metacells@meta.data %>%
-  dplyr::mutate(new_annotation = dplyr::recode(new_annotation,
-                                               "B cells" = "B.cells",
-                                               "Macrophages" = "Macrophages.cells",
-                                               "Mast cells" = "Mast.cells",
-                                               "Dendritic cells" = "Dendritic.cells",
-                                               "T cells" = "Tcells",
-                                               "NK cells" = "NK.cells",
-                                               "Plasma cells" = "Plasma"))
+  dplyr::mutate(Most.likely.LM22.cell.type = dplyr::recode(Most.likely.LM22.cell.type,
+                                                           "B cells memory" = "B.memory",
+                                                           "B cells naive" = "B.naive",
+                                                           "Macrophages M0" = "Macrophages.M0",
+                                                           "Macrophages M1" = "Macrophages.M1",
+                                                           "Macrophages M2" = "Macrophages.M2",
+                                                           "Mast cells activated" = "Mast.activated",
+                                                           "Mast cells resting" = "Mast.resting",
+                                                           "Dendritic cells activated" = "Dendritic.cells.activated",
+                                                           "Dendritic cells resting" = "Dendritic.cells.resting",
+                                                           "NK cells activated" = "NK.activated",
+                                                           "NK cells activated" = "NK.activated",
+                                                           "T cells CD4 memory activated" = "CD4.memory.activated",
+                                                           "T cells CD4 memory resting" = "CD4.memory.resting",
+                                                           "T cells CD8" = "CD8.cells",
+                                                           "T cells follicular helper" = "T.cells.helper",
+                                                           "T cells regulatory (Tregs)" = "T.cells.regulatory",
+                                                           "Plasma cells" = "Plasma"))
 ```
 
 Save metacells
 ```{r}
-save(metacells, file = "Metacells_Zilionis.RData")
+save(metacells, file = "output/Metacells_Zilionis.RData")
 ```
 

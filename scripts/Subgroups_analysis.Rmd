@@ -7,27 +7,34 @@ output: html_document
 
 Set up environment
 ```{r setup, include=FALSE}
+here::i_am("scripts/Subgroups_analysis.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
 library(multideconv)
 library(dplyr)
 library(factoextra)
+library(DeconRNASeq)
+library(doParallel)
 set.seed(123) #For reproducibility
 ```
 
 Load input
 ```{r}
-raw_counts = read.csv("../input/raw_counts_Mariathasan.csv", row.names = 1)
+raw_counts = read.csv("input/raw_counts_Mariathasan.csv", row.names = 1)
 ```
 
 Deconvolution
 ```{r}
-deconv = multideconv::compute.deconvolution(raw_counts, normalized = T, credentials.mail = "marcelo.hurtado@inserm.fr", 
-                                            credentials.token = "734212f6ad77fc4eea2bdb502792f294", 
-                                            file_name = "Mariathasan", doParallel = T, workers = 3)
+deconv = compute.deconvolution(raw_counts, normalized = T, 
+                               credentials.mail = Sys.getenv("CBSX_EMAIL"), 
+                               credentials.token = Sys.getenv("CBSX_TOKEN"), 
+                               file_name = "Mariathasan", doParallel = T, workers = 5)
 ```
 
-Cell processing
+Cell subgroups
 ```{r}
-subgroups = compute.deconvolution.analysis(deconvolution = deconv, corr = 0.7, seed = 123, file_name = "Mariathasan") 
+subgroups = compute.deconvolution.analysis(deconvolution = deconv, 
+                                           corr = 0.7, seed = 123, return = TRUE,
+                                           file_name = "Mariathasan") 
 ```
 
 Extract base composition from subgroups
@@ -42,7 +49,7 @@ extract_base_composition <- function(composition, subgroups) {
 
   # Iterate over all subgroups
   for (feature in features) {
-    new_elements <- subgroups[[i]][[feature]]
+    new_elements <- subgroups[[feature]]
     composition <- c(composition, new_elements)
     composition <- composition[composition != feature]  # Remove subgroup already decompose
   }
@@ -50,43 +57,41 @@ extract_base_composition <- function(composition, subgroups) {
   # Recursive
   extract_base_composition(composition, subgroups)
 }
-
 ```
 
 Assign clusters per subgroups
 ```{r}
-cells_types = compute.cell.types(deconv)[[1]] #Extract original deconvolution per cell type
+cells_types = multideconv:::compute.cell.types(deconv)[[1]] #Extract original deconvolution per cell type
 cells_types_subgroups = subgroups[["Deconvolution subgroups per cell types"]] #Extract cell subgroups matrices
-deconv_subgroups = subgroups[["Deconvolution subgroups composition"]] #Extract cell subgroups composition
-  
+deconv_subgroups_nested = subgroups[["Deconvolution subgroups composition"]] #Extract cell subgroups composition (nested: cell type -> subgroup -> features)
+deconv_subgroups = list()
+for (.ct in names(deconv_subgroups_nested)){
+  deconv_subgroups = c(deconv_subgroups, deconv_subgroups_nested[[.ct]])
+  rm(.ct)
+}
+
 cell_clusters = list()
 all_cells = c()
 cont_clust = 1
 
+## Iterate over cell types and assign clusters based on subgroups
 for(i in 1:length(cells_types)){
-  if(ncol(cells_types[[i]]) != 0){
-    data = t(cells_types[[i]]) %>%
-      data.frame() %>%
-      dplyr::mutate(Clusters = 0)
-    
+  if(!is.null(cells_types_subgroups[[i]]) && ncol(cells_types_subgroups[[i]]) > 0){
+
     cell_subgroups = colnames(cells_types_subgroups[[i]])
+    feature_to_cluster = c()
 
     for(feature in cell_subgroups){
-      #Extract cell composition in recursive way
       composition = extract_base_composition(feature, deconv_subgroups)
       all_cells = c(all_cells, composition)
-      #Assign clusters
-      data = data %>%
-        dplyr::mutate(Clusters = if_else(rownames(.) %in% composition, cont_clust, Clusters))
-      cont_clust = cont_clust + 1 #Number of clusters equals length(cell_subgroups)
+      # Assign cluster id to all features in the composition
+      feature_to_cluster[composition] = cont_clust  
+      cont_clust = cont_clust + 1
     }
-    
-    cell_clusters[[i]] = data %>%
-      dplyr::filter(Clusters != 0) %>%
-      dplyr::pull("Clusters")
-    
+
+    cell_clusters[[i]] = feature_to_cluster
     names(cell_clusters)[i] = names(cells_types)[i]
-  }else{
+  } else {
     cell_clusters[[i]] = NULL
   }
 }
@@ -94,90 +99,143 @@ for(i in 1:length(cells_types)){
 
 Analysis silohuette scores
 ```{r}
+library(knitr)
+
+sil_results = data.frame(Cell_Type = character(), k_subgroups = integer(), k_hierarchical = integer(), Silhouette_Subgroups = numeric(), Silhouette_Raw = numeric(), stringsAsFactors = FALSE)
+
 for (i in 1:length(cell_clusters)){
-  if(length(cell_clusters[[i]])>10){
-    cells = names(cell_clusters)[i]
-    #Baseline quality
-    mat = deconv[,grep(cells, colnames(deconv))] #Extract matrix per cell type from original matrix
-    dist_mat <- as.dist(1 - cor(mat)) #Distance matrix
-    hc <- hclust(dist_mat)
-    k_stats = factoextra::fviz_nbclust(t(mat), FUN = hcut, method = "gap_stat", k.max = ncol(mat) - 1, diss = dist_mat) #Find optimal clusters
-    k_cluster = as.numeric(k_stats$data$clusters[which.max(k_stats$data$gap)]) #Extract optimal k
-    best_labels <- cutree(hc, k = k_cluster) #Extract clusters labels
-    sil_hc <- mean(cluster::silhouette(best_labels, dist_mat)[,3]) #Compute silhouette score
-    #Test quality
-    mat_sub = deconv[,colnames(deconv) %in% all_cells] #Filter for only features used for subgroupping
-    mat_sub = mat_sub[,grep(cells, colnames(mat_sub))] #Distance matrix
-    dist_sub <- dist(1 - cor(mat_sub)) #Distance matrix
-    sil_your <- mean(cluster::silhouette(cell_clusters[[cells]], dist_sub)[,3]) #Compute silhouette score
-    cat("Silhouette comparison", cells, ":\n")
-    cat(" - Subgrouping: ", round(sil_your, 3), "\n")
-    cat(" - Raw features:  ", round(sil_hc, 3), "\n")
-  }
+  clust_vec = cell_clusters[[i]]
+  n_clust = length(unique(clust_vec))
+  # Skip cell types with fewer than 2 subgroups or missing name
+  if(is.null(clust_vec) || n_clust < 2) next
+  cells = names(cell_clusters)[i]
+  if(is.null(cells) || cells == "") next
+  feat_names = names(clust_vec)
+  k_sub = n_clust
+
+  # --- Baseline: hierarchical clustering of all raw features with gap statistic k ---
+  mat = deconv[, grep(cells, colnames(deconv)), drop = FALSE]
+  mat = mat[, apply(mat, 2, var, na.rm = TRUE) > 0, drop = FALSE]
+  if(ncol(mat) < 3) next
+  dist_mat <- as.dist(1 - cor(mat))
+  k_stats = factoextra::fviz_nbclust(t(mat), FUN = hcut, method = "gap_stat",
+                                     k.max = ncol(mat) - 1, diss = dist_mat)
+  k_hc = as.numeric(k_stats$data$clusters[which.max(k_stats$data$gap)])
+  if(k_hc < 2) next
+  hc <- hclust(dist_mat)
+  best_labels <- cutree(hc, k = k_hc)
+  sil_hc_obj <- cluster::silhouette(best_labels, dist_mat)
+  if(!is.matrix(sil_hc_obj)) next
+  sil_hc <- mean(sil_hc_obj[, 3])
+
+  # --- Subgrouping: silhouette of the correlation-based subgroup assignment ---
+  # Restrict to base features present in deconv (some may have been filtered inside compute.deconvolution.analysis)
+  feat_in_deconv = feat_names[feat_names %in% colnames(deconv)]
+  clust_vec_matched = clust_vec[feat_names %in% colnames(deconv)]
+  # Exclude singletons (clusters with only 1 feature — silhouette is undefined for them)
+  non_singleton = names(table(clust_vec_matched)[table(clust_vec_matched) >= 2])
+  feat_in_deconv = feat_in_deconv[clust_vec_matched %in% non_singleton]
+  clust_vec_matched = clust_vec_matched[clust_vec_matched %in% non_singleton]
+  if(length(unique(clust_vec_matched)) < 2) next
+  mat_sub = deconv[, feat_in_deconv, drop = FALSE]
+  dist_sub <- as.dist(1 - cor(mat_sub))
+  sil_your_obj <- cluster::silhouette(clust_vec_matched, dist_sub)
+  if(!is.matrix(sil_your_obj)) next
+  sil_your <- mean(sil_your_obj[, 3])
+
+  sil_results = rbind(sil_results, data.frame(
+    Cell_Type = cells, k_subgroups = k_sub, k_hierarchical = k_hc,
+    Silhouette_Subgroups = round(sil_your, 3), Silhouette_Raw = round(sil_hc, 3)))
 }
+
+sil_results$Improvement = round(sil_results$Silhouette_Subgroups - sil_results$Silhouette_Raw, 3)
+write.csv(sil_results, "output/Silhouette_subgroups_vs_hierarchical.csv", row.names = FALSE)
+knitr::kable(sil_results, col.names = c("Cell Type", "k (Subgroups)", "k (Hierarchical)", "Silhouette (Subgroups)", "Silhouette (Raw)", "Improvement"), align = "lrrrrr", caption = "Silhouette score comparison: subgrouped vs raw deconvolution features")
 ```
 
 PCA analysis comparison
-```{r}
+```{r fig.width=10, fig.height=5}
 library(ggplot2)
+library(patchwork)
 
+# Raw features: remove features with >90% zeros
 raw_mat = deconv
-raw_mat = raw_mat[, colSums(raw_mat == 0, na.rm=TRUE) < round(0.9*nrow(raw_mat)) , drop=FALSE]
-#raw_mat = remove_low_variance(raw_mat, plot = F)[[1]]
+raw_mat = raw_mat[, colSums(raw_mat == 0, na.rm = TRUE) < round(0.9 * nrow(raw_mat)), drop = FALSE]
+
+# Subgrouped features
+sub_mat = subgroups$`Deconvolution matrix`
 
 # --- PCA on raw features ---
 pca_raw <- prcomp(raw_mat, center = TRUE, scale. = TRUE)
-pca_raw_df <- data.frame(PC1 = pca_raw$x[,1], PC2 = pca_raw$x[,2])
-pca_raw_df$Sample <- rownames(raw_mat)
-pca_raw_df$Type <- "Raw"
-
-sub_mat = subgroups$`Deconvolution matrix`
+var_raw  <- round(summary(pca_raw)$importance[2, 1:2] * 100, 1)
+pca_raw_df <- data.frame(PC1 = pca_raw$x[, 1], PC2 = pca_raw$x[, 2],
+                          Sample = rownames(raw_mat))
 
 # --- PCA on subgrouped features ---
 pca_sub <- prcomp(sub_mat, center = TRUE, scale. = TRUE)
-pca_sub_df <- data.frame(PC1 = pca_sub$x[,1], PC2 = pca_sub$x[,2])
-pca_sub_df$Sample <- rownames(sub_mat)
-pca_sub_df$Type <- "Subgroups"
+var_sub  <- round(summary(pca_sub)$importance[2, 1:2] * 100, 1)
+pca_sub_df <- data.frame(PC1 = pca_sub$x[, 1], PC2 = pca_sub$x[, 2],
+                          Sample = rownames(sub_mat))
 
-# --- Combine PCA results ---
-pca_all <- rbind(pca_raw_df, pca_sub_df)
+# --- Side-by-side panels (independent axes — PCAs cannot be overlaid) ---
+point_col = "#2c7bb6"
 
-# --- Plot comparison ---
-ggplot(pca_all, aes(x = PC1, y = PC2, color = Type)) +
-  geom_point(size = 2, alpha = 0.7) +
-  theme_minimal(base_size = 14) +
-  labs(title = "PCA Comparison: raw vs subgrouped features",
-       x = "PC1", y = "PC2") +
-  scale_color_manual(values = c("Raw" = "#1f77b4", "Subgroups" = "#ff7f0e"))
+p_raw = ggplot(pca_raw_df, aes(x = PC1, y = PC2)) +
+  geom_point(size = 2, alpha = 0.7, color = point_col) +
+  labs(title = "Raw deconvolution features",
+       x = paste0("PC1 (", var_raw[1], "%)"),
+       y = paste0("PC2 (", var_raw[2], "%)"),
+       subtitle = paste0(ncol(raw_mat), " features")) +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+
+p_sub = ggplot(pca_sub_df, aes(x = PC1, y = PC2)) +
+  geom_point(size = 2, alpha = 0.7, color = "#d7191c") +
+  labs(title = "Subgrouped features",
+       x = paste0("PC1 (", var_sub[1], "%)"),
+       y = paste0("PC2 (", var_sub[2], "%)"),
+       subtitle = paste0(ncol(sub_mat), " features")) +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+
+p_pca = p_raw + p_sub
+p_pca
+ggsave("Results/PCA_raw_vs_subgroups.pdf", plot = p_pca, width = 10, height = 5)
 ```
 
-Variance explained
+Procrustes analysis
 ```{r}
-cat("Raw Features - PC1 & PC2 variance explained:\n")
-print(round(summary(pca_raw)$importance[2, 1:2], 3))
+library(vegan)
 
-cat("\nSubgrouped Features - PC1 & PC2 variance explained:\n")
-print(round(summary(pca_sub)$importance[2, 1:2], 3))
+# Align top 10 PCs of subgrouped to raw — tests whether sample structure is preserved
+n_pc = min(10, ncol(pca_raw$x), ncol(pca_sub$x))
+proc = vegan::procrustes(pca_raw$x[, 1:n_pc], pca_sub$x[, 1:n_pc], symmetric = TRUE)
+prot = vegan::protest(pca_raw$x[, 1:n_pc], pca_sub$x[, 1:n_pc], permutations = 999)
+
+cat("Procrustes correlation (r):", round(prot$t0, 3), "\n")
+cat("Protest p-value:           ", prot$signif, "\n")
+cat("m2 statistic (0=perfect):  ", round(proc$ss, 3), "\n")
+
+# Residuals plot: large arrows = samples that moved between PCAs
+proc_df = data.frame(
+  raw_PC1 = proc$X[, 1], raw_PC2 = proc$X[, 2],
+  sub_PC1 = proc$Yrot[, 1], sub_PC2 = proc$Yrot[, 2]
+)
+
+p_proc = ggplot(proc_df) +
+  geom_segment(aes(x = raw_PC1, y = raw_PC2, xend = sub_PC1, yend = sub_PC2),
+               arrow = arrow(length = unit(0.15, "cm")), alpha = 0.5, color = "grey40") +
+  geom_point(aes(x = raw_PC1, y = raw_PC2), color = "#2c7bb6", size = 2) +
+  geom_point(aes(x = sub_PC1, y = sub_PC2), color = "#d7191c", size = 2) +
+  annotate("text", x = Inf, y = Inf, hjust = 1.1, vjust = 1.5, size = 4,
+           label = paste0("r = ", round(sqrt(1 - proc$ss), 3),
+                          "  p = ", prot$signif)) +
+  labs(title = "PCA overlap: raw vs subgrouped",
+       subtitle = "Blue = raw  |  Red = subgrouped  |  Arrows = displacement per sample",
+       x = "PC1 (rotated)", y = "PC2 (rotated)") +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+
+p_proc
+ggsave("Results/Procrustes_raw_vs_subgroups.pdf", plot = p_proc, width = 7, height = 6)
 ```
-
-Compare clustering compactness
-```{r}
-# Reduce to top 10 PCs
-pca_raw_10 <- pca_raw$x[, 1:10]
-pca_sub_10 <- pca_sub$x[, 1:10]
-
-# Use k-means with same k (e.g., 3) on both
-set.seed(123)
-k_raw <- kmeans(pca_raw_10, centers = 3)
-k_sub <- kmeans(pca_sub_10, centers = 3)
-
-# Silhouette comparison
-library(cluster)
-
-sil_raw <- mean(cluster::silhouette(k_raw$cluster, dist(pca_raw_10))[,3])
-sil_sub <- mean(cluster::silhouette(k_sub$cluster, dist(pca_sub_10))[,3])
-
-cat("Average silhouette (raw):", sil_raw, "\n")
-cat("Average silhouette (subgroups):", sil_sub, "\n")
-```
-

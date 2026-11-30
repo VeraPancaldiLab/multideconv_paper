@@ -1,0 +1,13 @@
+"Cell_Type","k_subgroups","k_hierarchical","Silhouette_Subgroups","Silhouette_Raw","Improvement"
+"B.cells",7,20,0.792,0.084,0.708
+"B.naive.cells",4,7,0.847,0.089,0.758
+"Macrophages.M1",5,12,0.702,0.1,0.602
+"Macrophages.M2",6,12,0.713,0.104,0.609
+"Monocytes",8,16,0.822,0.063,0.759
+"Neutrophils",7,12,0.928,0.049,0.879
+"CD4.cells",8,19,0.554,0.038,0.516
+"CD4.memory.resting",3,7,0.823,0.151,0.672
+"CD4.naive",4,7,0.856,0.088,0.768
+"Cancer",4,9,0.722,0.325,0.397
+"Endothelial",4,8,0.793,0.441,0.352
+"Mast.resting.cells",4,7,0.749,0.092,0.657

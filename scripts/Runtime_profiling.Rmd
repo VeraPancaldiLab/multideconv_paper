@@ -1,0 +1,250 @@
+---
+title: "Runtime profiling — deconvolution methods and integration"
+author: "Marcelo Hurtado"
+date: "2025-04-24"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+here::i_am("scripts/Runtime_profiling.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
+library(multideconv)
+library(dplyr)
+library(ggplot2)
+set.seed(123)
+```
+
+## Load bulk input
+```{r load-data}
+counts <- read.delim("input/Gide_log2TPM.txt", row.names = 1)
+colnames(counts) <- stringr::str_replace(colnames(counts), "X", "")
+n_samples <- ncol(counts)
+n_genes   <- nrow(counts)
+```
+
+## Load single-cell reference (for second-generation methods)
+```{r load-sc}
+# Package data from multideconv — same metacells used in Deconvolution_SC.Rmd
+data("metacells_data",     package = "multideconv")
+data("metacells_metadata", package = "multideconv")
+data("cell_labels",        package = "multideconv")
+data("sample_labels",      package = "multideconv")
+```
+
+## Helper: time a block, return elapsed seconds
+```{r helpers}
+time_block <- function(expr) {
+  t <- system.time(force(expr))
+  unname(t["elapsed"])
+}
+
+path_signatures <- system.file("signatures", package = "multideconv")
+sig_files       <- list.files(path_signatures, full.names = TRUE, pattern = "\\.txt$")
+sig_names       <- tools::file_path_sans_ext(basename(sig_files))
+
+cbsx_mail  <- Sys.getenv("CBSX_EMAIL")
+cbsx_token <- Sys.getenv("CBSX_TOKEN")
+
+timing_rows  <- list()
+per_sig_rows <- list()  
+```
+
+---
+
+## 1 — First-generation methods
+
+### 1a — Methods with variable signatures (Epidish, DeconRNASeq, DWLS, CBSX)
+
+Timed per-signature; totals accumulated into `timing_rows`.
+
+```{r profile-first-gen}
+
+# ── Quantiseq (single built-in signature) ──────────────────────────────────
+cat("Timing Quantiseq ...\n")
+t <- time_block(multideconv:::computeQuantiseq(counts))
+timing_rows[["Quantiseq"]] <- data.frame(
+  method    = "Quantiseq",
+  gen       = "1st generation",
+  n_sig     = 1L,
+  elapsed_s = t,
+  stringsAsFactors = FALSE
+)
+cat(sprintf("  done: %.1f s\n", t))
+
+# ── Signature-based first-gen methods ──────────────────────────────────────
+sig_methods_1gen <- list(
+  Epidish     = "computeEpiDISH",
+  DeconRNASeq = "computeDeconRNASeq",
+  DWLS        = "computeDWLS"
+)
+
+for (method_label in names(sig_methods_1gen)) {
+  fn <- get(sig_methods_1gen[[method_label]], envir = asNamespace("multideconv"))
+  cat(sprintf("Timing %s across %d signatures ...\n", method_label, length(sig_files)))
+  elapsed_per_sig <- numeric(length(sig_files))
+  for (i in seq_along(sig_files)) {
+    sig   <- utils::read.delim(sig_files[[i]], row.names = 1)
+    t_sig <- time_block(fn(counts, sig, sig_names[[i]]))
+    elapsed_per_sig[[i]] <- t_sig
+    per_sig_rows[[paste0(method_label, "__", sig_names[[i]])]] <- data.frame(
+      method    = method_label,
+      signature = sig_names[[i]],
+      elapsed_s = t_sig,
+      stringsAsFactors = FALSE
+    )
+    cat(sprintf("  [%s]: %.1f s\n", sig_names[[i]], t_sig))
+  }
+  timing_rows[[method_label]] <- data.frame(
+    method    = method_label,
+    gen       = "1st generation",
+    n_sig     = length(sig_files),
+    elapsed_s = sum(elapsed_per_sig),
+    stringsAsFactors = FALSE
+  )
+  cat(sprintf("  %s total: %.1f s\n", method_label, sum(elapsed_per_sig)))
+}
+
+# ── CBSX (web API, timed via omnideconv) ───────────────────────────────────
+cat("Timing CBSX across", length(sig_files), "signatures ...\n")
+cbsx_elapsed <- numeric(length(sig_files))
+for (i in seq_along(sig_files)) {
+  sig      <- utils::read.delim(sig_files[[i]], row.names = 1)
+  t_sig    <- time_block(
+    multideconv:::computeCBSX(counts, sig, cbsx_mail, cbsx_token, sig_names[[i]])
+  )
+  cbsx_elapsed[[i]] <- t_sig
+  per_sig_rows[[paste0("CBSX__", sig_names[[i]])]] <- data.frame(
+    method    = "CBSX",
+    signature = sig_names[[i]],
+    elapsed_s = t_sig,
+    stringsAsFactors = FALSE
+  )
+  cat(sprintf("  CBSX [%s]: %.1f s\n", sig_names[[i]], t_sig))
+}
+timing_rows[["CBSX"]] <- data.frame(
+  method    = "CBSX",
+  gen       = "1st generation",
+  n_sig     = length(sig_files),
+  elapsed_s = sum(cbsx_elapsed),
+  stringsAsFactors = FALSE
+)
+cat(sprintf("  CBSX total: %.1f s\n", sum(cbsx_elapsed)))
+
+# ── Checkpoint: save first-generation results ─────────────────────────────
+save(timing_rows, per_sig_rows, file = "output/Runtime_checkpoint_1gen.RData")
+```
+
+---
+
+## 2 — Second-generation methods
+
+Each method uses the metacell sc reference from the multideconv package.
+
+```{r profile-second-gen}
+sc_methods   <- c("Autogenes", "BayesPrism", "Bisque", "CPM", "SCDC") #MuSic
+timing_cache <- "output/sc_timing_cache"
+dir.create(timing_cache, showWarnings = FALSE, recursive = TRUE)
+
+# Each method saves both its deconvolution result and its elapsed time to disk
+# right after it completes. On restart, the cache file is detected and the
+# method is skipped — only timing is reloaded from the same file.
+for (method_label in sc_methods) {
+  timing_file <- file.path(timing_cache, paste0("timing_", method_label, ".rds"))
+
+  if (file.exists(timing_file)) {
+    t_sc <- readRDS(timing_file)
+    cat(sprintf("  %s: loaded from cache (%.1f s)\n", method_label, t_sc))
+  } else {
+    cat(sprintf("Timing %s ...\n", method_label))
+    t_sc <- time_block(
+      multideconv:::compute_sc_deconvolution_methods(
+        raw_counts       = counts,
+        normalized       = FALSE,
+        methods_sc       = method_label,
+        sc_object        = metacells_data,
+        sc_metadata      = metacells_metadata,
+        cell_annotations = "annotated_ct",
+        samples_ids      = "sample",
+        name_object      = "Vanderbilt",
+        n_cores          = 1
+      )
+    )
+    saveRDS(t_sc, timing_file)
+    cat(sprintf("  %s: %.1f s\n", method_label, t_sc))
+  }
+
+  timing_rows[[method_label]] <- data.frame(
+    method    = method_label,
+    gen       = "2nd generation",
+    n_sig     = NA_integer_,
+    elapsed_s = t_sc,
+    stringsAsFactors = FALSE
+  )
+}
+
+# ── Checkpoint: save first + second generation results ────────────────────
+save(timing_rows, per_sig_rows, file = "output/Runtime_checkpoint_2gen.RData")
+cat("Checkpoint saved: output/Runtime_checkpoint_2gen.RData\n")
+
+# Clean up per-method timing cache now that the combined checkpoint is saved
+invisible(lapply(sc_methods, function(m) {
+  f <- file.path(timing_cache, paste0("timing_", m, ".rds"))
+  if (file.exists(f)) file.remove(f)
+}))
+cat("Timing cache files removed.\n")
+```
+
+---
+
+## 3 — Integration step
+
+```{r profile-integration}
+load("output/Runtime_checkpoint_1gen.RData")
+timing_rows_1gen = timing_rows
+per_sig_rows_1gen = per_sig_rows
+load("output/Runtime_checkpoint_2gen.RData")
+timing_rows  <- c(timing_rows_1gen,  timing_rows)
+per_sig_rows <- c(per_sig_rows_1gen, per_sig_rows)
+
+deconv_full <- read.csv("output/Deconvolution_Gide.csv", row.names = 1)
+rownames(deconv_full) <- stringr::str_replace(rownames(deconv_full), "X", "")
+
+t_int <- time_block(
+  subgroups_tmp <- compute.deconvolution.analysis(
+    deconvolution = deconv_full, corr = 0.7, seed = 123
+  )
+)
+cat(sprintf("  Integration: %.1f s\n", t_int))
+timing_rows[["Integration"]] <- data.frame(
+  method    = "Integration",
+  gen       = "Integration",
+  n_sig     = NA_integer_,
+  elapsed_s = t_int,
+  stringsAsFactors = FALSE
+)
+rm(subgroups_tmp)
+```
+
+---
+
+## 4 — Summary table
+
+```{r summary-table}
+timing_df <- do.call(rbind, timing_rows) %>%
+  mutate(elapsed_s = round(elapsed_s, 1))
+
+total_1gen <- timing_df %>% filter(gen == "1st generation") %>%
+  summarise(elapsed_s = sum(elapsed_s)) %>%
+  mutate(method = "Total (1st gen)", gen = "Total", n_sig = NA_integer_)
+
+total_2gen <- timing_df %>% filter(gen == "2nd generation") %>%
+  summarise(elapsed_s = sum(elapsed_s)) %>%
+  mutate(method = "Total (2nd gen)", gen = "Total", n_sig = NA_integer_)
+
+timing_summary <- bind_rows(timing_df, total_1gen, total_2gen)
+print(timing_summary[, c("method", "gen", "n_sig", "elapsed_s")])
+write.csv(timing_summary, "output/Runtime_profiling.csv", row.names = FALSE)
+```
+
+---
+

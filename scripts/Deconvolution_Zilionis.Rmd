@@ -1,0 +1,83 @@
+---
+title: "Deconvolution_Zilionis"
+output: html_document
+date: "2026-06-03"
+---
+
+Set up environment
+```{r setup, include=FALSE}
+here::i_am("scripts/Deconvolution_Zilionis.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
+library(multideconv)
+library(Seurat)
+library(dplyr)
+library(SeuratDisk)
+set.seed(123) #For reproducibility
+```
+
+Load input
+```{r}
+load("~/Downloads/Zilionis_scRNA/Zilionis_scRNAseq.RData")
+load("~/Downloads/Zilionis_scRNA/Metacells_Zilionis.RData") #Load metacells
+```
+
+Rename cells to match nomenclature (avoid spaces!)
+```{r}
+seurat_object@meta.data <- seurat_object@meta.data %>%
+  dplyr::mutate(Most.likely.LM22.cell.type = dplyr::recode(Most.likely.LM22.cell.type,
+                                                           "B cells memory" = "B.memory",
+                                                           "B cells naive" = "B.naive",
+                                                           "Macrophages M0" = "Macrophages.M0",
+                                                           "Macrophages M1" = "Macrophages.M1",
+                                                           "Macrophages M2" = "Macrophages.M2",
+                                                           "Mast cells activated" = "Mast.activated",
+                                                           "Mast cells resting" = "Mast.resting",
+                                                           "Dendritic cells activated" = "Dendritic.cells.activated",
+                                                           "Dendritic cells resting" = "Dendritic.cells.resting",
+                                                           "NK cells activated" = "NK.activated",
+                                                           "NK cells activated" = "NK.activated",
+                                                           "T cells CD4 memory activated" = "CD4.memory.activated",
+                                                           "T cells CD4 memory resting" = "CD4.memory.resting",
+                                                           "T cells CD8" = "CD8.cells",
+                                                           "T cells follicular helper" = "T.cells.helper",
+                                                           "T cells regulatory (Tregs)" = "T.cells.regulatory",
+                                                           "Plasma cells" = "Plasma"))
+```
+
+Create pseudobulk from metacells
+```{r}
+bulk_data = create_sc_pseudobulk(seurat_object, cells_labels = "Most.likely.LM22.cell.type", sample_labels = "Patient", 
+                                 file_name = "Pseudobulk_sc")
+#bulk_data = read.csv("~/Downloads/Zilionis_scRNA/Pseudobulk_sc.csv", row.names = 1, sep = "\t")
+```
+
+Create signatures from metacells
+```{r}
+signatures = create_sc_signatures(metacells@assays$RNA@counts, metacells@meta.data, "Most.likely.LM22.cell.type", "Patient", credentials.mail = Sys.getenv("CBSX_EMAIL"), 
+                                  credentials.token = Sys.getenv("CBSX_TOKEN"), bulk_rna = bulk_data, methods_sig = "CIBERSORTx",
+                                  name_signature = "Zilionis")
+```
+
+Deconvolution all without signature creation
+```{r}
+deconv = compute.deconvolution(bulk_data, normalized = F, credentials.mail = Sys.getenv("CBSX_EMAIL"), credentials.token = Sys.getenv("CBSX_TOKEN"),
+                               file_name = "Pseudobulk", create_signature = F,  sc_matrix = metacells@assays$RNA@counts, sc_metadata = metacells@meta.data, sc_deconv = T,
+                               cell_label = "Most.likely.LM22.cell.type", sample_label = "Patient", name_sc_signature = "Zilionis", workers = 6)
+#deconv = read.csv("output/Deconvolution_Pseudobulk.csv", row.names = 1)
+```
+
+Benchmarking deconvolution
+
+Groundtruth
+```{r}
+tab <- table(single.cell.data@meta.data$sample, single.cell.data@meta.data$annotated_ct)
+cells_groundtruth <- as.data.frame.matrix(prop.table(tab, margin = 1))
+#cells_groundtruth = read.csv("output/Cells_groundtruth_Vanderbilt.csv", row.names = 1)
+```
+
+Benchmark 
+```{r}
+deconv = deconv[,-grep("Quantiseq_uncharacterized_cell", colnames(deconv))]
+corr_matrix = compute.benchmark(deconv, cells_groundtruth, cells_extra = c("Mural.cells", "Myeloid.cells", "T.cells.proliferative"),
+                                corr_type = "pearson", scatter = F, pval = 0.05, file_name = "Vanderbilt", plot = T, height = 12, width = 12)
+```

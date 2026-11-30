@@ -1,0 +1,14 @@
+"method","gen","n_sig","elapsed_s"
+"Quantiseq","1st generation",1,1
+"Epidish","1st generation",7,8.2
+"DeconRNASeq","1st generation",7,3.7
+"DWLS","1st generation",7,441
+"CBSX","1st generation",7,1059.7
+"Autogenes","2nd generation",NA,425.8
+"BayesPrism","2nd generation",NA,5559.5
+"Bisque","2nd generation",NA,5.5
+"CPM","2nd generation",NA,20973.5
+"SCDC","2nd generation",NA,44.6
+"Integration","Integration",NA,2.5
+"Total (1st gen)","Total",NA,1513.6
+"Total (2nd gen)","Total",NA,27008.9

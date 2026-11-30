@@ -5,6 +5,11 @@ date: "2025-06-19"
 output: html_document
 ---
 
+```{r setup, include=FALSE}
+here::i_am("scripts/Benchmark_Zilionis.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
+```
+
 Load libraries
 ```{r}
 library(Decosus)
@@ -19,12 +24,12 @@ load("~/Downloads/Zilionis_scRNA/Metacells_Zilionis.RData")
 
 Load pseudobulk
 ```{r}
-pseudobulk = read.csv("../../LungPredict_DC_paper/input/pseudobulk_Zilionis.csv", row.names = 1, sep = "\t")
+pseudobulk = read.csv("../LungPredict_DC_paper/input/pseudobulk_Zilionis.csv", row.names = 1, sep = "\t")
 ```
 
 Load deconvolution 
 ```{r}
-deconv_multideconv = read.csv("../../LungPredict_DC_paper/input/Deconvolution_Zilionis_pseudobulk.csv", row.names = 1)
+deconv_multideconv = read.csv("../LungPredict_DC_paper/input/Deconvolution_Zilionis_pseudobulk.csv", row.names = 1)
 deconv_multideconv = deconv_multideconv[,-grep("Zilionis", colnames(deconv_multideconv))]
 ```
 
@@ -73,19 +78,22 @@ tab <- table(metacells@meta.data$Patient, metacells@meta.data$new_annotation)
 cells_groundtruth <- as.data.frame.matrix(prop.table(tab, margin = 1))
 ```
 
-Benchmark 
+Benchmark multideconv vs public methods
 ```{r}
-#[,grep("Subgroup", colnames(deconv_subgroups[[1]]))]
-source("benchmark_function.R")
+source("scripts/benchmark_function.R")
 data = cbind(deconv_subgroups[[1]], deconv_consensus, deconv_decosus)
-corr_matrix = benchmarking_deconvolution(data, cells_groundtruth, include_combinations = c("multideconv", "Decosus", "Consensus"),
-                                         corr_type = "pearson", scatter = F, pval = 0.05, file_name = "Zilionis_benchmark", height = 5, width = 10)
+corr_matrix = benchmarking_deconvolution(data, cells_groundtruth,
+                                         include_combinations = c("multideconv", "Decosus", "Consensus"),
+                                         corr_type = "pearson", scatter = F, pval = 0.05,
+                                         file_name = "Zilionis_benchmark", height = 5, width = 10)
 ```
 
 Benchmark subgroups performance
 ```{r}
-x = deconv_subgroups[[1]][,grep("Subgroup", colnames(deconv_subgroups[[1]]))]
-corr_matrix = benchmarking_deconvolution(x, cells_groundtruth, include_combinations = c("Subgroup.1.Iteration.1", "Subgroup.1.Iteration.2",
-                                                                                        "Subgroup.2.Iteration.1"),
-                                         corr_type = "pearson", scatter = F, pval = 0.05, file_name = "Zilionis_Subgroups", height = 5, width = 10)
+# compute.benchmark now handles subgroup column renaming automatically —
+# no need to subset to Subgroup columns or hardcode include_combinations.
+corr_matrix_subgroups = compute.benchmark(deconv_subgroups[[1]], cells_groundtruth,
+                                          corr_type = "pearson", scatter = F, pval = 0.05,
+                                          plot = T, file_name = "Zilionis_Subgroups",
+                                          height = 5, width = 10)
 ```
