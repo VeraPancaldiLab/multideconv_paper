@@ -5,23 +5,22 @@ date: "2025-04-24"
 output: html_document
 ---
 
-Four parameters are evaluated across the `multideconv` integration pipeline.
+Three parameters of `compute.deconvolution.analysis()` (multideconv >= 0.2.0) are evaluated.
 
-| # | Parameter | Type |
-|---|-----------|------|
-| 1 | Grouping correlation threshold (`corr`) | exposed |
-| 2 | Pruning threshold (within-cell-type deduplication) | hardcoded |
-| 3 | Zero-filter threshold (fraction of zeros allowed) | hardcoded |
-| 4 | Low-variance filter quantile | hardcoded |
+| # | Parameter | Argument | Default |
+|---|-----------|----------|---------|
+| 1 | Grouping correlation threshold | `corr` | 0.7 |
+| 2 | Zero-filter threshold (maximum fraction of zeros allowed) | `zero_thr` | 0.9 |
+| 3 | Low-variability filter (minimum coefficient of variation) | `cv_thr` | 0.1 |
 
-For every experiment we report **structural stability**: Spearman correlation between
-the sample-level distance matrices of each run and a reference run (middle of the
-tested range). A value near 1 means the parameter change did not affect sample
-structure; lower values indicate sensitivity.
+Each parameter is tested on 7 values (steps of 0.05 for `corr` and `zero_thr`, 0.10 for `cv_thr`), keeping the other two parameters at
+their default. For every value we report **structural stability**: Spearman correlation
+between the sample-level distance matrices of that run and a reference run computed with
+the default value. A value near 1 means the parameter change did not affect sample
+structure; lower values indicate sensitivity. The reference run (stability = 1 by
+definition) is excluded from the summary mean and SD.
 
 ```{r setup, include=FALSE}
-here::i_am("scripts/Parameter_sensitivity.Rmd")
-knitr::opts_knit$set(root.dir = here::here())
 library(multideconv)
 library(dplyr)
 library(ggplot2)
@@ -35,8 +34,8 @@ set.seed(123)
 ## Load input
 
 ```{r load-data}
-lnames      <- load("~/Documents/CellTFusion_paper/input/Melanoma/Input/dataInput_Melanoma.RData")
-deconv_full <- read.csv("output/Deconvolution_Melanoma.csv", row.names = 1)
+lnames      <- load("input/Melanoma/dataInput_Melanoma.RData")
+deconv_full <- read.csv("output/Melanoma/Deconvolution_Melanoma.csv", row.names = 1, check.names = FALSE) # from ML_analysis.Rmd (linear TPM input)
 
 shared      <- intersect(rownames(deconv_full), rownames(traitData))
 deconv_full <- deconv_full[shared, , drop = FALSE]
@@ -58,21 +57,17 @@ dist_vec <- function(mat) {
 # Spearman correlation between two distance vectors
 dist_cor <- function(v1, v2) cor(v1, v2, method = "spearman")
 
-# Given a list of output matrices and an index for the reference run,
-# return a data frame with the stability correlation per run
-stability_df <- function(mats, param_values, ref_idx, param_name) {
-  ref_v <- dist_vec(mats[[ref_idx]])
+# Given a list of output matrices and the default value of the parameter (reference run),
+# return a data frame with the stability correlation per run and a flag for the reference
+stability_df <- function(mats, param_values, default_value, param_name) {
+  ref_idx <- which.min(abs(param_values - default_value)) # tolerant to floating point in seq()
+  ref_v   <- dist_vec(mats[[ref_idx]])
   data.frame(
     param     = param_values,
     stability = sapply(mats, function(m) dist_cor(dist_vec(m), ref_v)),
+    reference = seq_along(param_values) == ref_idx,
     stringsAsFactors = FALSE
-  ) %>% setNames(c(param_name, "stability"))
-}
-
-prefilter <- function(mat, zero_thr = 0.9, var_quantile = 0.25) {
-  mat  <- mat[, colSums(mat == 0, na.rm = TRUE) < round(zero_thr * nrow(mat)), drop = FALSE]
-  vars <- apply(mat, 2, var)
-  mat[, vars >= quantile(vars, var_quantile), drop = FALSE]
+  ) %>% setNames(c(param_name, "stability", "reference"))
 }
 ```
 
@@ -80,7 +75,7 @@ prefilter <- function(mat, zero_thr = 0.9, var_quantile = 0.25) {
 
 ## Experiment 1 — Grouping correlation threshold (`corr`)
 
-Tested: 0.60 – 0.90 in steps of 0.05 (7 values). Reference: middle value (0.75).
+Tested: 0.60 – 0.90 in steps of 0.05 (7 values). Reference: default (0.70).
 
 ```{r exp1-grouping-corr, message=FALSE, warning=FALSE}
 corr_values <- seq(0.60, 0.90, by = 0.05)
@@ -88,82 +83,46 @@ corr_values <- seq(0.60, 0.90, by = 0.05)
 mats_e1 <- lapply(corr_values, function(c_val)
   compute.deconvolution.analysis(
     deconvolution = deconv_full, corr = c_val, batch = batch_var,
-    seed = 123, return = FALSE, verbose = FALSE)[["Deconvolution matrix"]]
+    return = FALSE, verbose = FALSE)[["Deconvolution matrix"]]
 )
 
-df_e1 <- stability_df(mats_e1, corr_values, ref_idx = 4L, "corr")
+df_e1 <- stability_df(mats_e1, corr_values, default_value = 0.70, "corr")
 ```
 
 ---
 
-## Experiment 2 — Pruning threshold
+## Experiment 2 — Zero-filter threshold (`zero_thr`)
 
-Tested: 0.80 – 0.95 in steps of 0.025 (7 values). Reference: middle value (0.875).
+Tested: 0.70 – 1.00 in steps of 0.05 (7 values). Reference: default (0.90).
 
-```{r exp2-pruning, message=FALSE, warning=FALSE}
-prune_values     <- seq(0.80, 0.95, by = 0.025)
-deconv_filt_base <- prefilter(deconv_full)
-cells_base       <- multideconv:::compute.cell.types(deconv_filt_base)[[1]]
+```{r exp2-zero-filter, message=FALSE, warning=FALSE}
+zero_thrs <- seq(0.70, 1.00, by = 0.05)
 
-run_with_pruning <- function(p_val) {
-  cells_p <- lapply(seq_along(cells_base), function(i) {
-    d <- cells_base[[i]]
-    if (!is.null(ncol(d)) && ncol(d) > 1)
-      multideconv:::removeCorrelatedFeatures(d, p_val, names(cells_base)[i],
-                                             123, "spearman")[[1]]
-    else d
-  })
-  names(cells_p) <- names(cells_base)
-  compute.deconvolution.analysis(do.call(cbind, cells_p), corr = 0.70, batch = batch_var,
-    seed = 123, return = FALSE, verbose = FALSE)[["Deconvolution matrix"]]
-}
+mats_e2 <- lapply(zero_thrs, function(z_val)
+  compute.deconvolution.analysis(
+    deconvolution = deconv_full, zero_thr = z_val, batch = batch_var,
+    return = FALSE, verbose = FALSE)[["Deconvolution matrix"]]
+)
 
-mats_e2 <- lapply(prune_values, run_with_pruning)
-df_e2   <- stability_df(mats_e2, prune_values, ref_idx = 4L, "prune")
+df_e2 <- stability_df(mats_e2, zero_thrs, default_value = 0.90, "zero_thr")
 ```
 
 ---
 
-## Experiment 3 — Zero-filter threshold
+## Experiment 3 — Low-variability filter (`cv_thr`)
 
-Tested: 0.70 – 1.00 in steps of 0.05 (7 values). Reference: middle value (0.85).
+Tested: 0 – 0.60 in steps of 0.10 (7 values). Reference: default (0.10).
 
-```{r exp3-zero-filter, message=FALSE, warning=FALSE}
-zero_thrs <- seq(0.70, 1.00, length.out = 7)
+```{r exp3-cv-filter, message=FALSE, warning=FALSE}
+cv_thrs <- seq(0, 0.60, by = 0.10)
 
-run_with_zero_thr <- function(z) {
-  mat  <- deconv_full[,
-    colSums(deconv_full == 0, na.rm = TRUE) < round(z * nrow(deconv_full)), drop = FALSE]
-  vars <- apply(mat, 2, var)
-  mat  <- mat[, vars >= quantile(vars, 0.25), drop = FALSE]
-  compute.deconvolution.analysis(mat, corr = 0.70, batch = batch_var,
-    seed = 123, return = FALSE, verbose = FALSE)[["Deconvolution matrix"]]
-}
+mats_e3 <- lapply(cv_thrs, function(cv)
+  compute.deconvolution.analysis(
+    deconvolution = deconv_full, cv_thr = cv, batch = batch_var,
+    return = FALSE, verbose = FALSE)[["Deconvolution matrix"]]
+)
 
-mats_e3 <- lapply(zero_thrs, run_with_zero_thr)
-df_e3   <- stability_df(mats_e3, zero_thrs, ref_idx = 4L, "zero_thr")
-```
-
----
-
-## Experiment 4 — Low-variance filter quantile
-
-Tested: 0 – 0.60 in steps of 0.10 (7 values). Reference: middle value (0.30).
-
-```{r exp4-variance-quantile, message=FALSE, warning=FALSE}
-var_quantiles <- seq(0, 0.60, by = 0.10)
-
-run_with_var_q <- function(vq) {
-  mat  <- deconv_full[,
-    colSums(deconv_full == 0, na.rm = TRUE) < round(0.9 * nrow(deconv_full)), drop = FALSE]
-  vars <- apply(mat, 2, var)
-  if (vq > 0) mat <- mat[, vars >= quantile(vars, vq), drop = FALSE]
-  compute.deconvolution.analysis(mat, corr = 0.70, batch = batch_var,
-    seed = 123, return = FALSE, verbose = FALSE)[["Deconvolution matrix"]]
-}
-
-mats_e4 <- lapply(var_quantiles, run_with_var_q)
-df_e4   <- stability_df(mats_e4, var_quantiles, ref_idx = 4L, "var_quantile")
+df_e3 <- stability_df(mats_e3, cv_thrs, default_value = 0.10, "cv_thr")
 ```
 
 ---
@@ -172,7 +131,6 @@ df_e4   <- stability_df(mats_e4, var_quantiles, ref_idx = 4L, "var_quantile")
 
 ```{r figure, fig.width=7, fig.height=5}
 clr_blue   <- "#4393c3"
-clr_green  <- "#5aae61"
 clr_orange <- "#e08214"
 clr_purple <- "#9970ab"
 
@@ -181,28 +139,24 @@ base_theme <- theme_classic(base_size = 11) +
         plot.title = element_text(face = "bold", size = 11))
 
 param_colors <- c("Grouping threshold"    = clr_blue,
-                  "Pruning threshold"     = clr_green,
                   "Zero-filter threshold" = clr_orange,
-                  "Variance quantile cut" = clr_purple)
+                  "CV filter threshold"   = clr_purple)
 
 tested_ranges <- c(
-  "Grouping threshold"    = sprintf("%.2f-%.2f", min(corr_values),    max(corr_values)),
-  "Pruning threshold"     = sprintf("%.2f-%.2f", min(prune_values),   max(prune_values)),
-  "Zero-filter threshold" = sprintf("%.2f-%.2f", min(zero_thrs),      max(zero_thrs)),
-  "Variance quantile cut" = sprintf("%.2f-%.2f", min(var_quantiles),  max(var_quantiles))
+  "Grouping threshold"    = sprintf("%.2f-%.2f (default 0.70)", min(corr_values), max(corr_values)),
+  "Zero-filter threshold" = sprintf("%.2f-%.2f (default 0.90)", min(zero_thrs),   max(zero_thrs)),
+  "CV filter threshold"   = sprintf("%.2f-%.2f (default 0.10)", min(cv_thrs),     max(cv_thrs))
 )
 
+# Instability (1 - stability) of each run against the default, excluding the reference run itself
+inst_e1 <- 1 - df_e1$stability[!df_e1$reference]
+inst_e2 <- 1 - df_e2$stability[!df_e2$reference]
+inst_e3 <- 1 - df_e3$stability[!df_e3$reference]
 
 df_summary <- data.frame(
   parameter  = names(param_colors),
-  mean_drop  = c(1 - mean(df_e1$stability),
-                 1 - mean(df_e2$stability),
-                 1 - mean(df_e3$stability),
-                 1 - mean(df_e4$stability)),
-  sd_drop    = c(sd(1 - df_e1$stability),
-                 sd(1 - df_e2$stability),
-                 sd(1 - df_e3$stability),
-                 sd(1 - df_e4$stability)),
+  mean_drop  = c(mean(inst_e1), mean(inst_e2), mean(inst_e3)),
+  sd_drop    = c(sd(inst_e1),   sd(inst_e2),   sd(inst_e3)),
   range_label = unname(tested_ranges[names(param_colors)])
 ) %>%
   mutate(
@@ -222,12 +176,11 @@ p_summary <- ggplot(df_summary, aes(x = parameter, y = mean_drop, fill = paramet
   scale_fill_manual(values = param_colors, guide = "none") +
   scale_y_continuous(
     limits = c(-0.012, max(df_summary$ymax) * 1.35),
-    expand = c(0, 0),
-    breaks = seq(0, 0.15, by = 0.05)
+    expand = c(0, 0)
   ) +
   labs(
     title    = "Structural stability across parameter ranges",
-    subtitle = "Mean ± SD of instability (1 - Spearman coef) across tested values. Italic labels show tested range.",
+    subtitle = "Mean ± SD of instability (1 - Spearman coef) vs the default, across the 6 non-default values.\nItalic labels show tested range.",
     x = NULL, y = "Mean instability (1 - Spearman coef)"
   ) +
   base_theme +
@@ -266,7 +219,6 @@ ml_e1 <- lapply(corr_values, function(c_val) {
     task_type                    = "classification",
     trait.positive               = "R",
     metric                       = "AUROC",
-    stack                        = FALSE,
     k_folds                      = 5,
     n_rep                        = 5,
     LODO                         = TRUE,
@@ -280,43 +232,17 @@ ml_e1 <- lapply(corr_values, function(c_val) {
   data.frame(corr = c_val, AUROC = res$Model$resample$AUROC)
 })
 df_ml_e1 <- bind_rows(ml_e1)
-save(df_ml_e1, file = "output/Sensitivity_ML_corr.RData")
-```
-
-```{r ml-prune, message=FALSE, warning=FALSE}
-ml_e2 <- lapply(prune_values, function(p_val) {
-  res <- compute_features.training.ML(
-    features_train               = deconv,
-    target_var                   = target,
-    task_type                    = "classification",
-    trait.positive               = "R",
-    metric                       = "AUROC",
-    stack                        = FALSE,
-    k_folds                      = 5,
-    n_rep                        = 5,
-    LODO                         = TRUE,
-    batch_var                    = traitData$Cohort,
-    file_name                    = sprintf("Sensitivity_prune_%.3f", p_val),
-    ncores                       = 4,
-    return                       = FALSE,
-    fold_construction_fun        = prepare_multideconv_folds,
-    fold_construction_args_fixed = list(prune_thr = p_val, batch = traitData$Cohort, cells_extra = NULL)
-  )
-  data.frame(prune = p_val, AUROC = res$Model$resample$AUROC)
-})
-df_ml_e2 <- bind_rows(ml_e2)
-save(df_ml_e2, file = "output/Sensitivity_ML_prune.RData")
+save(df_ml_e1, file = "output/Sensitivity_analysis/Sensitivity_ML_corr.RData")
 ```
 
 ```{r ml-zero, message=FALSE, warning=FALSE}
-ml_e3 <- lapply(zero_thrs, function(z_val) {
+ml_e2 <- lapply(zero_thrs, function(z_val) {
   res <- compute_features.training.ML(
     features_train               = deconv,
     target_var                   = target,
     task_type                    = "classification",
     trait.positive               = "R",
     metric                       = "AUROC",
-    stack                        = FALSE,
     k_folds                      = 5,
     n_rep                        = 5,
     LODO                         = TRUE,
@@ -329,46 +255,44 @@ ml_e3 <- lapply(zero_thrs, function(z_val) {
   )
   data.frame(zero_thr = z_val, AUROC = res$Model$resample$AUROC)
 })
-df_ml_e3 <- bind_rows(ml_e3)
-save(df_ml_e3, file = "output/Sensitivity_ML_zero.RData")
+df_ml_e2 <- bind_rows(ml_e2)
+save(df_ml_e2, file = "output/Sensitivity_analysis/Sensitivity_ML_zero.RData")
 ```
 
-```{r ml-var, message=FALSE, warning=FALSE}
-ml_e4 <- lapply(var_quantiles, function(vq) {
+```{r ml-cv, message=FALSE, warning=FALSE}
+ml_e3 <- lapply(cv_thrs, function(cv) {
   res <- compute_features.training.ML(
     features_train               = deconv,
     target_var                   = target,
     task_type                    = "classification",
     trait.positive               = "R",
     metric                       = "AUROC",
-    stack                        = FALSE,
     k_folds                      = 5,
     n_rep                        = 5,
     LODO                         = TRUE,
     batch_var                    = traitData$Cohort,
-    file_name                    = sprintf("Sensitivity_varq_%.2f", vq),
+    file_name                    = sprintf("Sensitivity_cv_%.2f", cv),
     ncores                       = 4,
     return                       = FALSE,
     fold_construction_fun        = prepare_multideconv_folds,
-    fold_construction_args_fixed = list(var_quantile = vq, batch = traitData$Cohort, cells_extra = NULL)
+    fold_construction_args_fixed = list(cv_thr = cv, batch = traitData$Cohort, cells_extra = NULL)
   )
-  data.frame(var_quantile = vq, AUROC = res$Model$resample$AUROC)
+  data.frame(cv_thr = cv, AUROC = res$Model$resample$AUROC)
 })
-df_ml_e4 <- bind_rows(ml_e4)
-save(df_ml_e4, file = "output/Sensitivity_ML_varq.RData")
+df_ml_e3 <- bind_rows(ml_e3)
+save(df_ml_e3, file = "output/Sensitivity_analysis/Sensitivity_ML_cv.RData")
 ```
 
-```{r ml-figure, fig.width=8, fig.height=10}
-load("output/Sensitivity_ML_corr.RData")
-load("output/Sensitivity_ML_prune.RData")
-load("output/Sensitivity_ML_zero.RData")
-load("output/Sensitivity_ML_varq.RData")
+```{r ml-figure, fig.width=8, fig.height=8}
+load("output/Sensitivity_analysis/Sensitivity_ML_corr.RData")
+load("output/Sensitivity_analysis/Sensitivity_ML_zero.RData")
+load("output/Sensitivity_analysis/Sensitivity_ML_cv.RData")
 
 make_ml_plot <- function(df, x_var, x_lab, clr, title_prefix, x_breaks = NULL) {
   sc <- if (!is.null(x_breaks)) scale_x_continuous(breaks = x_breaks) else
           scale_x_continuous()
-  ggplot(df, aes_string(x = x_var, y = "AUROC")) +
-    geom_boxplot(aes_string(group = x_var), fill = clr, alpha = 0.6,
+  ggplot(df, aes(x = .data[[x_var]], y = AUROC)) +
+    geom_boxplot(aes(group = .data[[x_var]]), fill = clr, alpha = 0.6,
                  outlier.size = 1.2, width = diff(range(df[[x_var]])) / (length(unique(df[[x_var]])) * 1.5)) +
     stat_summary(fun = mean, geom = "line", colour = clr, linewidth = 0.9) +
     stat_summary(fun = mean, geom = "point", colour = clr, size = 2.5) + sc +
@@ -377,12 +301,11 @@ make_ml_plot <- function(df, x_var, x_lab, clr, title_prefix, x_breaks = NULL) {
     base_theme
 }
 
-pm1 <- make_ml_plot(df_ml_e1, "corr",         "Grouping threshold",    clr_blue,   "A", x_breaks = round(corr_values,  2))
-pm2 <- make_ml_plot(df_ml_e2, "prune",        "Pruning threshold",     clr_green,  "B", x_breaks = round(prune_values, 3))
-pm3 <- make_ml_plot(df_ml_e3, "zero_thr",    "Zero-filter threshold", clr_orange, "C", x_breaks = round(zero_thrs,   2))
-pm4 <- make_ml_plot(df_ml_e4, "var_quantile","Variance quantile cut", clr_purple, "D", x_breaks = round(var_quantiles, 2))
+pm1 <- make_ml_plot(df_ml_e1, "corr",     "Grouping threshold",    clr_blue,   "A", x_breaks = round(corr_values, 2))
+pm2 <- make_ml_plot(df_ml_e2, "zero_thr", "Zero-filter threshold", clr_orange, "B", x_breaks = round(zero_thrs,   2))
+pm3 <- make_ml_plot(df_ml_e3, "cv_thr",   "CV filter threshold",   clr_purple, "C", x_breaks = round(cv_thrs,     2))
 
-fig_ml <- (pm1 / pm2 / pm3 / pm4) +
+fig_ml <- (pm1 / pm2 / pm3) +
   plot_annotation(
     title    = "Parameter sensitivity - immunotherapy response prediction (6 melanoma cohorts, LODO)",
     subtitle = "AUROC from LODO × 5 repetitions per parameter value. Line = mean.",
@@ -392,10 +315,9 @@ fig_ml <- (pm1 / pm2 / pm3 / pm4) +
     )
   )
 
-pdf("Results/Parameter_sensitivity_AUROC.pdf", width = 8, height = 13)
+pdf("Results/Parameter_sensitivity_AUROC.pdf", width = 8, height = 10)
 print(fig_ml)
 dev.off()
 
 fig_ml
 ```
-

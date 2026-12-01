@@ -7,8 +7,6 @@ output: html_document
 
 Set up environment
 ```{r setup, include=FALSE}
-here::i_am("scripts/Subgroups_analysis.Rmd")
-knitr::opts_knit$set(root.dir = here::here())
 library(multideconv)
 library(dplyr)
 library(factoextra)
@@ -17,25 +15,31 @@ library(doParallel)
 set.seed(123) #For reproducibility
 ```
 
-Load input
+Deconvolution (raw counts, TPM-normalized by multideconv). Cached in output/Mariathasan/: delete the file to recompute it
 ```{r}
-raw_counts = read.csv("input/raw_counts_Mariathasan.csv", row.names = 1)
+deconv_file = "output/Mariathasan/Deconvolution_Mariathasan.csv"
+if (!file.exists(deconv_file)) {
+  raw_counts = read.csv("input/Mariathasan/raw_counts_Mariathasan.csv", row.names = 1)
+  deconv = compute.deconvolution(raw_counts, normalized = T,
+                                 credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                 credentials.token = Sys.getenv("CBSX_TOKEN"),
+                                 file_name = "Mariathasan", doParallel = T, workers = 5)
+  file.rename("Results/Deconvolution_Mariathasan.csv", deconv_file)
+}
+deconv = read.csv(deconv_file, row.names = 1, check.names = FALSE)
 ```
 
-Deconvolution
+Cell subgroups (the CSVs written by multideconv to Results/ are moved to output/Mariathasan/)
 ```{r}
-deconv = compute.deconvolution(raw_counts, normalized = T, 
-                               credentials.mail = Sys.getenv("CBSX_EMAIL"), 
-                               credentials.token = Sys.getenv("CBSX_TOKEN"), 
-                               file_name = "Mariathasan", doParallel = T, workers = 5)
+subgroups = compute.deconvolution.analysis(deconvolution = deconv,
+                                           corr = 0.7, corr_type = "spearman", return = TRUE,
+                                           file_name = "Mariathasan")
+for (f in c("Deconvolution_after_subgrouping_Mariathasan.csv", "Cell_subgroups_Mariathasan.csv")) {
+  file.rename(file.path("Results", f), file.path("output/Mariathasan", f))
+}
 ```
 
-Cell subgroups
-```{r}
-subgroups = compute.deconvolution.analysis(deconvolution = deconv, 
-                                           corr = 0.7, seed = 123, return = TRUE,
-                                           file_name = "Mariathasan") 
-```
+#################### Result 1: Subgroup quality 
 
 Extract base composition from subgroups
 ```{r}
@@ -114,17 +118,23 @@ for (i in 1:length(cell_clusters)){
   k_sub = n_clust
 
   # --- Baseline: hierarchical clustering of all raw features with gap statistic k ---
-  mat = deconv[, grep(cells, colnames(deconv)), drop = FALSE]
+  # Features of this cell type as defined by multideconv (same split used to build the subgroups)
+  mat = cells_types[[cells]]
   mat = mat[, apply(mat, 2, var, na.rm = TRUE) > 0, drop = FALSE]
   if(ncol(mat) < 3) next
-  dist_mat <- as.dist(1 - cor(mat))
+  dist_mat <- as.dist(1 - cor(mat, method = "spearman"))
   k_stats = factoextra::fviz_nbclust(t(mat), FUN = hcut, method = "gap_stat",
                                      k.max = ncol(mat) - 1, diss = dist_mat)
   k_hc = as.numeric(k_stats$data$clusters[which.max(k_stats$data$gap)])
   if(k_hc < 2) next
   hc <- hclust(dist_mat)
   best_labels <- cutree(hc, k = k_hc)
-  sil_hc_obj <- cluster::silhouette(best_labels, dist_mat)
+  # Exclude singletons, as for the subgroups below (their silhouette is 0 by convention, not a quality measure)
+  non_singleton_hc = names(table(best_labels)[table(best_labels) >= 2])
+  best_labels = best_labels[best_labels %in% non_singleton_hc]
+  if(length(unique(best_labels)) < 2) next
+  dist_hc <- as.dist(1 - cor(mat[, names(best_labels), drop = FALSE], method = "spearman"))
+  sil_hc_obj <- cluster::silhouette(best_labels, dist_hc)
   if(!is.matrix(sil_hc_obj)) next
   sil_hc <- mean(sil_hc_obj[, 3])
 
@@ -138,7 +148,7 @@ for (i in 1:length(cell_clusters)){
   clust_vec_matched = clust_vec_matched[clust_vec_matched %in% non_singleton]
   if(length(unique(clust_vec_matched)) < 2) next
   mat_sub = deconv[, feat_in_deconv, drop = FALSE]
-  dist_sub <- as.dist(1 - cor(mat_sub))
+  dist_sub <- as.dist(1 - cor(mat_sub, method = "spearman"))
   sil_your_obj <- cluster::silhouette(clust_vec_matched, dist_sub)
   if(!is.matrix(sil_your_obj)) next
   sil_your <- mean(sil_your_obj[, 3])
@@ -149,93 +159,80 @@ for (i in 1:length(cell_clusters)){
 }
 
 sil_results$Improvement = round(sil_results$Silhouette_Subgroups - sil_results$Silhouette_Raw, 3)
-write.csv(sil_results, "output/Silhouette_subgroups_vs_hierarchical.csv", row.names = FALSE)
+write.csv(sil_results, "output/Subgroup_quality/Silhouette_subgroups_vs_hierarchical.csv", row.names = FALSE)
 knitr::kable(sil_results, col.names = c("Cell Type", "k (Subgroups)", "k (Hierarchical)", "Silhouette (Subgroups)", "Silhouette (Raw)", "Improvement"), align = "lrrrrr", caption = "Silhouette score comparison: subgrouped vs raw deconvolution features")
 ```
 
-PCA analysis comparison
-```{r fig.width=10, fig.height=5}
-library(ggplot2)
-library(patchwork)
+#################### Result 2: Structure preservation
 
-# Raw features: remove features with >90% zeros
-raw_mat = deconv
-raw_mat = raw_mat[, colSums(raw_mat == 0, na.rm = TRUE) < round(0.9 * nrow(raw_mat)), drop = FALSE]
+Raw and subgrouped matrices
+```{r}
+library(ggplot2)
+
+# Raw features: the same features that entered the subgrouping, i.e. without the ones
+# compute.deconvolution.analysis() discarded (high zeros, low variance, unsupported cell types)
+discarded = c(colnames(subgroups[["Discarded features with high number of zeros"]]),
+              colnames(subgroups[["Discarded features with low variance"]]),
+              colnames(subgroups[["Discarded cell types"]]))
+raw_mat = deconv[, !colnames(deconv) %in% discarded, drop = FALSE]
 
 # Subgrouped features
 sub_mat = subgroups$`Deconvolution matrix`
-
-# --- PCA on raw features ---
-pca_raw <- prcomp(raw_mat, center = TRUE, scale. = TRUE)
-var_raw  <- round(summary(pca_raw)$importance[2, 1:2] * 100, 1)
-pca_raw_df <- data.frame(PC1 = pca_raw$x[, 1], PC2 = pca_raw$x[, 2],
-                          Sample = rownames(raw_mat))
-
-# --- PCA on subgrouped features ---
-pca_sub <- prcomp(sub_mat, center = TRUE, scale. = TRUE)
-var_sub  <- round(summary(pca_sub)$importance[2, 1:2] * 100, 1)
-pca_sub_df <- data.frame(PC1 = pca_sub$x[, 1], PC2 = pca_sub$x[, 2],
-                          Sample = rownames(sub_mat))
-
-# --- Side-by-side panels (independent axes — PCAs cannot be overlaid) ---
-point_col = "#2c7bb6"
-
-p_raw = ggplot(pca_raw_df, aes(x = PC1, y = PC2)) +
-  geom_point(size = 2, alpha = 0.7, color = point_col) +
-  labs(title = "Raw deconvolution features",
-       x = paste0("PC1 (", var_raw[1], "%)"),
-       y = paste0("PC2 (", var_raw[2], "%)"),
-       subtitle = paste0(ncol(raw_mat), " features")) +
-  theme_classic(base_size = 13) +
-  theme(plot.title = element_text(face = "bold"))
-
-p_sub = ggplot(pca_sub_df, aes(x = PC1, y = PC2)) +
-  geom_point(size = 2, alpha = 0.7, color = "#d7191c") +
-  labs(title = "Subgrouped features",
-       x = paste0("PC1 (", var_sub[1], "%)"),
-       y = paste0("PC2 (", var_sub[2], "%)"),
-       subtitle = paste0(ncol(sub_mat), " features")) +
-  theme_classic(base_size = 13) +
-  theme(plot.title = element_text(face = "bold"))
-
-p_pca = p_raw + p_sub
-p_pca
-ggsave("Results/PCA_raw_vs_subgroups.pdf", plot = p_pca, width = 10, height = 5)
 ```
 
-Procrustes analysis
-```{r}
-library(vegan)
+Information loss: R squared of each grouped feature against its subgroup
+```{r fig.width=7, fig.height=8}
+# Ungrouped features are kept as they are (no loss), so only grouped features are tested.
+# Spearman, as used by compute.deconvolution.analysis() to build the subgroups.
+composition = subgroups[["Deconvolution subgroups composition"]]
 
-# Align top 10 PCs of subgrouped to raw — tests whether sample structure is preserved
-n_pc = min(10, ncol(pca_raw$x), ncol(pca_sub$x))
-proc = vegan::procrustes(pca_raw$x[, 1:n_pc], pca_sub$x[, 1:n_pc], symmetric = TRUE)
-prot = vegan::protest(pca_raw$x[, 1:n_pc], pca_sub$x[, 1:n_pc], permutations = 999)
+r2_results = data.frame()
+for (cell in names(composition)){
+  for (subgroup in names(composition[[cell]])){
+    for (feature in composition[[cell]][[subgroup]]){
+      rho = cor(raw_mat[, feature], sub_mat[, subgroup], method = "spearman")
+      r2_results = rbind(r2_results, data.frame(Cell_type = cell, Subgroup = subgroup, Feature = feature, R2 = rho^2))
+    }
+  }
+}
 
-cat("Procrustes correlation (r):", round(prot$t0, 3), "\n")
-cat("Protest p-value:           ", prot$signif, "\n")
-cat("m2 statistic (0=perfect):  ", round(proc$ss, 3), "\n")
+write.csv(r2_results, "output/Subgroup_quality/R2_features_vs_subgroups.csv", row.names = FALSE)
 
-# Residuals plot: large arrows = samples that moved between PCAs
-proc_df = data.frame(
-  raw_PC1 = proc$X[, 1], raw_PC2 = proc$X[, 2],
-  sub_PC1 = proc$Yrot[, 1], sub_PC2 = proc$Yrot[, 2]
-)
-
-p_proc = ggplot(proc_df) +
-  geom_segment(aes(x = raw_PC1, y = raw_PC2, xend = sub_PC1, yend = sub_PC2),
-               arrow = arrow(length = unit(0.15, "cm")), alpha = 0.5, color = "grey40") +
-  geom_point(aes(x = raw_PC1, y = raw_PC2), color = "#2c7bb6", size = 2) +
-  geom_point(aes(x = sub_PC1, y = sub_PC2), color = "#d7191c", size = 2) +
-  annotate("text", x = Inf, y = Inf, hjust = 1.1, vjust = 1.5, size = 4,
-           label = paste0("r = ", round(sqrt(1 - proc$ss), 3),
-                          "  p = ", prot$signif)) +
-  labs(title = "PCA overlap: raw vs subgrouped",
-       subtitle = "Blue = raw  |  Red = subgrouped  |  Arrows = displacement per sample",
-       x = "PC1 (rotated)", y = "PC2 (rotated)") +
+p_r2 = ggplot(r2_results, aes(x = reorder(Cell_type, R2, median), y = R2)) +
+  geom_boxplot(outlier.shape = NA, fill = "grey90") +
+  geom_jitter(width = 0.15, size = 1, alpha = 0.6, color = "#d7191c") +
+  coord_flip() +
+  labs(title = "Grouped features vs subgroup median",
+       subtitle = paste0(nrow(r2_results), " features | median R2 = ", round(median(r2_results$R2), 3)),
+       x = NULL, y = expression(R^2 ~ "(Spearman)")) +
   theme_classic(base_size = 13) +
   theme(plot.title = element_text(face = "bold"))
 
-p_proc
-ggsave("Results/Procrustes_raw_vs_subgroups.pdf", plot = p_proc, width = 7, height = 6)
+p_r2
+ggsave("Results/R2_features_vs_subgroups.pdf", plot = p_r2, width = 7, height = 8)
+```
+
+Patient similarity: pairwise distances with raw vs subgrouped features
+```{r fig.width=6, fig.height=6}
+# Euclidean distance between every pair of patients, on scaled features
+dist_raw = dist(scale(raw_mat))
+dist_sub = dist(scale(sub_mat))
+
+# If the patient structure is preserved, pairs that are close (or far) with raw features
+# stay close (or far) with subgrouped features
+r_dist = cor(as.vector(dist_raw), as.vector(dist_sub), method = "spearman")
+
+dist_df = data.frame(Raw = as.vector(dist_raw), Subgrouped = as.vector(dist_sub))
+
+p_dist = ggplot(dist_df, aes(x = Raw, y = Subgrouped)) +
+  geom_point(size = 0.5, alpha = 0.2, color = "#2c7bb6") +
+  geom_smooth(method = "lm", se = FALSE, color = "#d7191c") +
+  labs(title = "Distance between patients",
+       subtitle = paste0(length(dist_raw), " patient pairs | Spearman r = ", round(r_dist, 3)),
+       x = "Distance with raw features", y = "Distance with subgrouped features") +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+
+p_dist
+ggsave("Results/Patient_distances_raw_vs_subgroups.pdf", plot = p_dist, width = 6, height = 6)
 ```

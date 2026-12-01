@@ -7,8 +7,6 @@ format: html
 
 ## Setup
 ```{r setup, message=FALSE, warning=FALSE}
-here::i_am("scripts/Validation_PBMC.qmd")
-knitr::opts_knit$set(root.dir = here::here())
 set.seed(123)
 library(GEOquery)
 library(dplyr)
@@ -33,7 +31,7 @@ Finotello dataset
 
 Metadata
 ```{r download-finotello, message=FALSE, warning=FALSE}
-gse107572_cache <- "output/PBMC_validation/GSE107572_raw.RData"
+gse107572_cache <- "input/PBMC_validation/GSE107572_raw.RData"
 if (!file.exists(gse107572_cache)) {
   gse107572 <- GEOquery::getGEO("GSE107572", GSEMatrix = TRUE, getGPL = FALSE)
   save(gse107572, file = gse107572_cache)
@@ -48,7 +46,7 @@ Counts
 tpm_finotello_cache <- "output/PBMC_validation/finotello_tpm.RData"
 if (!file.exists(tpm_finotello_cache)) {
   supp_files_fino <- GEOquery::getGEOSuppFiles("GSE107572", makeDirectory = FALSE,
-                                                baseDir = "output/PBMC_validation/")
+                                                baseDir = "input/PBMC_validation/")
   tpm_file_fino   <- rownames(supp_files_fino)[
     grep("PBMC.*tpm|tpm.*PBMC|TPM", rownames(supp_files_fino), ignore.case = TRUE)[1]]
   finotello_tpm <- read.table(gzfile(tpm_file_fino), header = TRUE, row.names = 1,
@@ -114,6 +112,8 @@ load("output/PBMC_validation/finotello_preprocessed.RData")
 ## Step 4 — Run compute.deconvolution()
 
 ```{r deconv-finotello, message=FALSE, warning=FALSE}
+# Input is already TPM (normalized = FALSE). Cached because it is the slow step:
+# delete the cache file to recompute it (e.g. after updating multideconv)
 deconv_fino_cache <- "output/PBMC_validation/deconv_finotello.RData"
 if (!file.exists(deconv_fino_cache)) {
   deconv_finotello <- compute.deconvolution(
@@ -124,6 +124,8 @@ if (!file.exists(deconv_fino_cache)) {
     file_name         = "Finotello"
   )
   save(deconv_finotello, file = deconv_fino_cache)
+  # compute.deconvolution() writes the .csv to Results/: keep it with the other outputs of this script
+  file.rename("Results/Deconvolution_Finotello.csv", "output/PBMC_validation/Deconvolution_Finotello.csv")
 } else {
   load(deconv_fino_cache)
 }
@@ -134,36 +136,26 @@ if (!file.exists(deconv_fino_cache)) {
 ## Step 5 — Run compute.deconvolution.analysis()
 
 ```{r subgroups-finotello, message=FALSE, warning=FALSE}
-subgroups_fino_cache <- "output/PBMC_validation/subgroups_finotello.RData"
-if (!file.exists(subgroups_fino_cache)) {
-  subgroups_finotello <- compute.deconvolution.analysis(
-    deconvolution = deconv_finotello, corr = 0.8, corr_type = "spearman",
-    seed = 123, file_name = "Finotello", return = TRUE)
-  save(subgroups_finotello, file = subgroups_fino_cache)
-} else {
-  load(subgroups_fino_cache)
+subgroups_finotello <- compute.deconvolution.analysis(
+  deconvolution = deconv_finotello, corr = 0.7, corr_type = "spearman",
+  file_name = "Finotello", return = TRUE)
+
+# return = TRUE writes the .csv files to Results/: keep them with the other outputs of this script
+for (f in c("Deconvolution_after_subgrouping_Finotello.csv", "Cell_subgroups_Finotello.csv")) {
+  file.rename(file.path("Results", f), file.path("output/PBMC_validation", f))
 }
-deconv_sub_finotello <- subgroups_finotello[[1]]
+save(subgroups_finotello, file = "output/PBMC_validation/subgroups_finotello.RData") # used by Deconvolution_dictionary.Rmd
+
+deconv_sub_finotello <- subgroups_finotello[["Deconvolution matrix"]]
 ```
 
 ---
 
-## Step 6 — Build FACS ground truth tables
+## Step 6 — Build FACS ground truth table
 
 ```{r facs-ground-truth, message=FALSE, warning=FALSE}
-build_facs_groundtruth <- function(facs_df, mapping) {
-  gt <- data.frame(matrix(NA, nrow = nrow(facs_df), ncol = length(mapping)))
-  rownames(gt) <- rownames(facs_df)
-  colnames(gt) <- names(mapping)
-  for (ct in names(mapping)) {
-    matched <- intersect(mapping[[ct]], colnames(facs_df))
-    if (length(matched) > 0)
-      gt[[ct]] <- rowSums(facs_df[, matched, drop = FALSE], na.rm = TRUE)
-  }
-  gt[, colSums(!is.na(gt)) > 0, drop = FALSE]
-}
-
-finotello_facs_mapping <- list(
+# multideconv cell type name -> FACS column
+finotello_facs_mapping <- c(
   B.cells            = "b_cells",
   CD4.non.regulatory = "cd4+_t_cells", ## This corresponds to non reg
   CD8.cells          = "cd8+_t_cells",
@@ -174,7 +166,9 @@ finotello_facs_mapping <- list(
   Neutrophils        = "neutrophils"
 )
 
-facs_gt_finotello <- build_facs_groundtruth(facs_finotello_aligned, finotello_facs_mapping)
+facs_gt_finotello <- facs_finotello_aligned[, finotello_facs_mapping, drop = FALSE]
+colnames(facs_gt_finotello) <- names(finotello_facs_mapping)
+
 write.csv(facs_gt_finotello, "output/PBMC_validation/facs_groundtruth_finotello.csv")
 facs_gt_finotello = read.csv("output/PBMC_validation/facs_groundtruth_finotello.csv", row.names = 1)
 ```
@@ -187,87 +181,155 @@ facs_gt_finotello = read.csv("output/PBMC_validation/facs_groundtruth_finotello.
 corr_sub_fino <- compute.benchmark(
   deconvolution = deconv_sub_finotello,
   groundtruth   = facs_gt_finotello,
-  corr_type     = "pearson", scatter = TRUE, pval = 0.05,
+  corr_type     = "spearman", scatter = FALSE, pval = 0.05,
   plot          = TRUE, file_name = "Finotello_Subgroups",
-  height = 10, width = 8)
+  height = 5.5, width = 8)
 
 corr_raw_fino <- compute.benchmark(
   deconvolution = deconv_finotello,
   groundtruth   = facs_gt_finotello,
-  corr_type     = "pearson", scatter = FALSE, pval = 1,
+  corr_type     = "spearman", scatter = FALSE, pval = 1,
   plot          = TRUE, file_name = "Finotello_RawMethods",
   height = 10, width = 10)
+```
+
+Scatter plots: one grid for the raw methods and one for the subgroups
+```{r scatter-grids, message=FALSE, warning=FALSE}
+# One panel per method-signature combination (or subgroup), with the estimates of all cell types vs FACS
+# (same panels as the scatter plots of compute.benchmark(), gathered in a single figure)
+scatter_grid <- function(deconvolution, groundtruth, title, ncol) {
+  # Subgroups are named CellType_Subgroup.i: put the subgroup first, as compute.benchmark() does
+  colnames(deconvolution) <- sub("^(.+?)_(Subgroup\\..+)$", "\\2_\\1", colnames(deconvolution))
+  samples <- intersect(rownames(deconvolution), rownames(groundtruth))
+
+  plot_df <- do.call(rbind, lapply(colnames(groundtruth), function(ct) {
+    cols <- colnames(deconvolution)[endsWith(colnames(deconvolution), paste0("_", ct))]
+    do.call(rbind, lapply(cols, function(col) data.frame(
+      Combination = sub(paste0("_", ct), "", col, fixed = TRUE),
+      Cell_type   = ct,
+      Estimate    = deconvolution[samples, col],
+      FACS        = groundtruth[samples, ct])))
+  }))
+  plot_df$Combination <- factor(plot_df$Combination, levels = unique(plot_df$Combination))
+  n_rows <- ceiling(nlevels(plot_df$Combination) / ncol)
+
+  # Spearman r and p-value per cell type in each panel, written one line per cell type in its colour
+  stats_df <- plot_df %>%
+    group_by(Combination, Cell_type) %>%
+    summarise(
+      r = suppressWarnings(cor(Estimate, FACS, method = "spearman")),
+      p = tryCatch(suppressWarnings(cor.test(Estimate, FACS, method = "spearman", exact = FALSE)$p.value),
+                   error = function(e) NA),
+      .groups = "drop") %>%
+    group_by(Combination) %>%
+    mutate(line  = row_number(),
+           label = sprintf("r = %.2f, p = %.2g", r, p)) %>%
+    ungroup()
+
+  p <- ggplot(plot_df, aes(x = FACS, y = Estimate, colour = Cell_type)) +
+    geom_point(size = 1.5, alpha = 0.85) +
+    geom_smooth(method = "lm", se = FALSE, linewidth = 0.5) + # one line per cell type
+    geom_text(data = stats_df, aes(label = label, colour = Cell_type, vjust = 1.3 * line),
+              x = -Inf, y = Inf, hjust = -0.05, size = 2, inherit.aes = FALSE, show.legend = FALSE) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.6))) + # room for the labels above the points
+    facet_wrap(~ Combination, scales = "free", ncol = ncol) +
+    scale_colour_brewer(palette = "Dark2", name = NULL) +
+    labs(title = title, x = "True cell fractions (FACS)", y = "Estimated cell fractions") +
+    theme_classic(base_size = 9) +
+    theme(strip.background = element_blank(),
+          strip.text = element_text(face = "bold", size = 7),
+          legend.position = "bottom")
+
+  list(plot = p, width = 2.6 * ncol, height = 2.8 * n_rows + 1)
+}
+
+grid_raw <- scatter_grid(deconv_finotello, facs_gt_finotello, "Raw deconvolution methods vs FACS", ncol = 6)
+grid_sub <- scatter_grid(deconv_sub_finotello, facs_gt_finotello, "multideconv subgroups vs FACS", ncol = 5)
+
+ggsave("Results/Scatter_grid_Finotello_RawMethods.pdf", grid_raw$plot, width = grid_raw$width, height = grid_raw$height)
+ggsave("Results/Scatter_grid_Finotello_Subgroups.pdf", grid_sub$plot, width = grid_sub$width, height = grid_sub$height)
+grid_raw$plot
+grid_sub$plot
+```
+
+## Supplementary Table 6 — composition and accuracy of the subgroups
+
+```{r table-s6, message=FALSE, warning=FALSE}
+# One row per subgroup of the cell types measured by FACS: Spearman correlation of the subgroup with FACS,
+# and its members with their own correlation (members ordered from best to worst)
+composition <- subgroups_finotello[["Deconvolution subgroups composition"]]
+samples     <- rownames(facs_gt_finotello)
+
+table_s6 <- do.call(rbind, lapply(colnames(facs_gt_finotello), function(ct) {
+  do.call(rbind, lapply(names(composition[[ct]]), function(subgroup) {
+    members     <- composition[[ct]][[subgroup]]
+    test        <- suppressWarnings(cor.test(deconv_sub_finotello[samples, subgroup], facs_gt_finotello[, ct],
+                                             method = "spearman", exact = FALSE))
+    rho_members <- sapply(members, function(f) cor(deconv_finotello[samples, f], facs_gt_finotello[, ct], method = "spearman"))
+    rho_members <- sort(rho_members, decreasing = TRUE)
+    data.frame(Cell_type    = ct,
+               Subgroup     = subgroup,
+               Spearman_rho = round(unname(test$estimate), 2),
+               p_value      = signif(test$p.value, 2),
+               n_members    = length(members),
+               Members      = paste0(names(rho_members), " (rho = ", round(rho_members, 2), ")", collapse = "\n"))
+  }))
+}))
+table_s6 <- table_s6 %>% arrange(match(Cell_type, colnames(facs_gt_finotello)), desc(Spearman_rho))
+
+write.csv(table_s6, "output/PBMC_validation/Supplementary_Table_6_Finotello.csv", row.names = FALSE)
+knitr::kable(table_s6[, -6], caption = "Subgroups of the FACS cell types and their Spearman correlation with FACS")
 ```
 
 ## Averaging baseline vs subgroup estimate
 
 ```{r averaging-baseline, message=FALSE, warning=FALSE}
-# Build a deconvolution matrix where each cell type column is the median
-# across all method-signature estimates for that cell type in deconv_finotello.
-n_signatures <- setNames(
-  sapply(names(finotello_facs_mapping), function(ct_name)
-    length(grep(paste0("_", ct_name, "$"), colnames(deconv_finotello)))),
-  names(finotello_facs_mapping)
-)
+# Consensus baseline: for each cell type, the median across all its method-signature estimates
+cells_types <- multideconv:::compute.cell.types(deconv_finotello)[[1]][colnames(facs_gt_finotello)]
+n_estimates <- sapply(cells_types, ncol) # Number of estimates summarised per cell type
+n_estimates
 
-avg_list <- lapply(names(finotello_facs_mapping), function(ct_name) {
-  ct_cols <- grep(paste0("_", ct_name, "$"), colnames(deconv_finotello), value = TRUE)
-  if (length(ct_cols) == 0) return(NULL)
-  matrixStats::rowMedians(as.matrix(deconv_finotello[, ct_cols, drop = FALSE]), na.rm = TRUE)
-})
-names(avg_list) <- names(finotello_facs_mapping)
-avg_list <- Filter(Negate(is.null), avg_list)
-deconv_avg_finotello <- as.data.frame(avg_list, check.names = FALSE)
+deconv_avg_finotello <- data.frame(lapply(cells_types, function(mat) matrixStats::rowMedians(as.matrix(mat))),
+                                   row.names = rownames(deconv_finotello), check.names = FALSE)
+colnames(deconv_avg_finotello) <- paste0("Median_", colnames(deconv_avg_finotello))
 
-common_avg <- intersect(rownames(deconv_avg_finotello), rownames(facs_finotello_aligned))
+corr_avg_fino <- compute.benchmark(
+  deconvolution = deconv_avg_finotello,
+  groundtruth   = facs_gt_finotello,
+  corr_type     = "spearman", scatter = FALSE, pval = 0.05,
+  plot          = TRUE, file_name = "Finotello_Averaging",
+  height = 4, width = 8)
+corr_avg_fino
 
-plot_df_avg <- do.call(rbind, lapply(names(finotello_facs_mapping), function(ct_name) {
-  facs_col <- finotello_facs_mapping[[ct_name]]
-  if (!ct_name %in% colnames(deconv_avg_finotello)) return(NULL)
-  if (!facs_col %in% colnames(facs_finotello_aligned)) return(NULL)
-  data.frame(
-    sample    = common_avg,
-    Estimate  = deconv_avg_finotello[common_avg, ct_name],
-    FACS      = facs_finotello_aligned[common_avg, facs_col],
-    cell_type = ct_name,
-    stringsAsFactors = FALSE
-  )
-}))
+# Scatter plot per cell type: median estimate vs FACS
+plot_df_avg <- do.call(rbind, lapply(colnames(facs_gt_finotello), function(ct) data.frame(
+  Cell_type = ct,
+  Estimate  = deconv_avg_finotello[rownames(facs_gt_finotello), paste0("Median_", ct)],
+  FACS      = facs_gt_finotello[, ct])))
 
 per_ct_stats_avg <- plot_df_avg %>%
-  group_by(cell_type) %>%
+  group_by(Cell_type) %>%
   summarise(
-    r    = round(cor(Estimate, FACS, use = "complete.obs"), 2),
-    rmse = round(sqrt(mean((Estimate - FACS)^2, na.rm = TRUE)), 3),
-    p    = tryCatch(cor.test(Estimate, FACS)$p.value, error = function(e) NA),
-    .groups = "drop"
-  ) %>%
-  mutate(
-    n_sig = n_signatures[cell_type],
-    label = sprintf("r = %.2f\np = %.2g\nRMSE = %.3f\nn = %d estimates", r, p, rmse, n_sig)
-  )
+    r    = cor(Estimate, FACS, method = "spearman"),
+    p    = cor.test(Estimate, FACS, method = "spearman", exact = FALSE)$p.value,
+    rmse = sqrt(mean((Estimate - FACS)^2)),
+    .groups = "drop") %>%
+  mutate(label = sprintf("r = %.2f\np = %.2g\nRMSE = %.3f\nn = %d estimates", r, p, rmse, n_estimates[Cell_type]))
 
-plot_df_avg <- left_join(plot_df_avg, per_ct_stats_avg[, c("cell_type", "label")],
-                         by = "cell_type")
-
-p_avg <- ggplot(plot_df_avg, aes(x = FACS, y = Estimate, colour = cell_type)) +
+p_avg <- ggplot(plot_df_avg, aes(x = FACS, y = Estimate, colour = Cell_type)) +
   geom_point(size = 2, alpha = 0.85) +
   geom_smooth(method = "lm", se = TRUE, colour = "grey30", linewidth = 0.6) +
-  geom_text(aes(label = label),
-            x = -Inf, y = Inf, hjust = -0.05, vjust = 1.2,
-            size = 2.8, family = "mono", colour = "grey20",
-            data = per_ct_stats_avg,
-            inherit.aes = FALSE) +
-  facet_wrap(~ cell_type, scales = "free", ncol = 4) +
+  geom_text(data = per_ct_stats_avg, aes(label = label), x = -Inf, y = Inf, hjust = -0.05, vjust = 1.2,
+            size = 2.8, family = "mono", colour = "grey20", inherit.aes = FALSE) +
+  facet_wrap(~ Cell_type, scales = "free", ncol = 4) +
   scale_colour_brewer(palette = "Dark2", guide = "none") +
-  labs(title = "Consensus average (all methods) vs FACS - per cell type",
-       x = "True cell fractions (FACS)",
-       y = "Median estimate across methods") +
+  labs(title = "Consensus median (all methods) vs FACS - per cell type",
+       x = "True cell fractions (FACS)", y = "Median estimate across methods") +
   theme_classic(base_size = 10) +
   theme(strip.background = element_blank(),
         strip.text = element_text(face = "bold", size = 8))
 
-print(p_avg)
+p_avg
 ggsave("Results/AveragingBaseline_Finotello.pdf", p_avg, width = 10, height = 5)
 ```
 
@@ -275,98 +337,17 @@ ggsave("Results/AveragingBaseline_Finotello.pdf", p_avg, width = 10, height = 5)
 
 Extra (checking quantiseq sanity against FACS):
 
-## Quantiseq sanity check (reproduce Finotello Fig. 1e)
+## Quantiseq sanity check (Finotello Fig. 1e)
 
-```{r quantiseq-sanity, message=FALSE, warning=FALSE, fig.width=5, fig.height=4.5}
-# Run Quantiseq directly on the aligned TPM matrix
-quantiseq_raw <- immunedeconv::deconvolute(as.matrix(expr_finotello),
-                                           "quantiseq", tumor = TRUE) %>%
-  tibble::column_to_rownames("cell_type") %>%
-  t() %>%
-  as.data.frame()
+```{r quantiseq-sanity, message=FALSE, warning=FALSE}
+# Quantiseq estimates are already part of the multideconv deconvolution
+quantiseq_finotello <- deconv_finotello[, grep("^Quantiseq_", colnames(deconv_finotello)), drop = FALSE]
 
-# Map Quantiseq cell type names to FACS column names
-qs_to_facs <- c(
-  "B cell"                       = "b_cells",
-  "T cell CD4+ (non-regulatory)" = "cd4+_t_cells",
-  "T cell CD8+"                  = "cd8+_t_cells",
-  "T cell regulatory (Tregs)"    = "tregs",
-  "NK cell"                      = "natural_killer_cells",
-  "Monocyte"                     = "monocytes",
-  "Myeloid dendritic cell"       = "myeloid_dendritic_cells",
-  "Neutrophil"                   = "neutrophils"
-)
-
-# Build long data frame: Quantiseq estimate vs FACS ground truth
-plot_df <- do.call(rbind, lapply(names(qs_to_facs), function(qs_ct) {
-  facs_ct <- qs_to_facs[[qs_ct]]
-  if (!qs_ct %in% colnames(quantiseq_raw) || !facs_ct %in% colnames(facs_finotello_aligned))
-    return(NULL)
-  common <- intersect(rownames(quantiseq_raw), rownames(facs_finotello_aligned))
-  data.frame(
-    sample    = common,
-    Quantiseq = quantiseq_raw[common, qs_ct],
-    FACS      = facs_finotello_aligned[common, facs_ct],
-    cell_type = qs_ct,
-    stringsAsFactors = FALSE
-  )
-}))
-
-# Correlation stats
-r_val   <- round(cor(plot_df$Quantiseq, plot_df$FACS, use = "complete.obs"), 2)
-rmse    <- round(sqrt(mean((plot_df$Quantiseq - plot_df$FACS)^2, na.rm = TRUE)), 3)
-n_pts   <- sum(!is.na(plot_df$Quantiseq) & !is.na(plot_df$FACS))
-p_val   <- cor.test(plot_df$Quantiseq, plot_df$FACS)$p.value
-
-label   <- sprintf("r = %.2f, p = %.2g\nRMSE = %.3f\nn = %d", r_val, p_val, rmse, n_pts)
-
-# ── Global scatter (all cell types) ──────────────────────────────────────────
-p_global <- ggplot(plot_df, aes(x = FACS, y = Quantiseq, colour = cell_type)) +
-  geom_point(size = 2.5, alpha = 0.85) +
-  geom_smooth(method = "lm", se = TRUE, colour = "navy", linewidth = 0.7,
-              aes(group = 1)) +
-  annotate("text", x = -Inf, y = Inf, label = label,
-           hjust = -0.1, vjust = 1.3, size = 3.2, family = "mono") +
-  scale_colour_brewer(palette = "Dark2", name = NULL) +
-  labs(title = "Quantiseq vs FACS — all cell types",
-       x = "True cell fractions (FACS)",
-       y = "quanTIseq cell fractions") +
-  theme_classic(base_size = 11) +
-  theme(legend.position = "right")
-
-print(p_global)
-
-# ── Per-cell-type scatter (faceted) ──────────────────────────────────────────
-per_ct_stats <- plot_df %>%
-  group_by(cell_type) %>%
-  summarise(
-    r    = round(cor(Quantiseq, FACS, use = "complete.obs"), 2),
-    rmse = round(sqrt(mean((Quantiseq - FACS)^2, na.rm = TRUE)), 3),
-    p    = tryCatch(cor.test(Quantiseq, FACS)$p.value, error = function(e) NA),
-    .groups = "drop"
-  ) %>%
-  mutate(label = sprintf("r = %.2f\np = %.2g\nRMSE = %.3f", r, p, rmse))
-
-plot_df <- left_join(plot_df, per_ct_stats[, c("cell_type", "label")], by = "cell_type")
-
-p_per_ct <- ggplot(plot_df, aes(x = FACS, y = Quantiseq, colour = cell_type)) +
-  geom_point(size = 2, alpha = 0.85) +
-  geom_smooth(method = "lm", se = TRUE, colour = "grey30", linewidth = 0.6) +
-  geom_text(aes(label = label),
-            x = -Inf, y = Inf, hjust = -0.05, vjust = 1.2,
-            size = 2.8, family = "mono", colour = "grey20",
-            data = per_ct_stats %>%
-              left_join(data.frame(cell_type = unique(plot_df$cell_type)), by = "cell_type"),
-            inherit.aes = FALSE) +
-  facet_wrap(~ cell_type, scales = "free", ncol = 4) +
-  scale_colour_brewer(palette = "Dark2", guide = "none") +
-  labs(title = "Quantiseq vs FACS — per cell type",
-       x = "True cell fractions (FACS)",
-       y = "quanTIseq cell fractions") +
-  theme_classic(base_size = 10) +
-  theme(strip.background = element_blank(),
-        strip.text = element_text(face = "bold", size = 8))
-
-print(p_per_ct)
+corr_qs_fino <- compute.benchmark(
+  deconvolution = quantiseq_finotello,
+  groundtruth   = facs_gt_finotello,
+  corr_type     = "spearman", scatter = FALSE, pval = 0.05,
+  plot          = FALSE, file_name = "Finotello_Quantiseq")
+# Its scatter plot is the Quantiseq_TIL10 panel of Results/Scatter_grid_Finotello_RawMethods.pdf
+corr_qs_fino
 ```
-

@@ -4540,17 +4540,6 @@
       ],
       "Hash": "a7d636ddde2ccafeea2d9dce88d87646"
     },
-    "permute": {
-      "Package": "permute",
-      "Version": "0.9-8",
-      "Source": "Repository",
-      "Repository": "RSPM",
-      "Requirements": [
-        "R",
-        "stats"
-      ],
-      "Hash": "82f0c2fd6920132a30b22eac82793f90"
-    },
     "pheatmap": {
       "Package": "pheatmap",
       "Version": "1.0.13",
@@ -6470,21 +6459,6 @@
         "rlang"
       ],
       "Hash": "c03fa420630029418f7e6da3667aac4a"
-    },
-    "vegan": {
-      "Package": "vegan",
-      "Version": "2.7-2",
-      "Source": "Repository",
-      "Repository": "RSPM",
-      "Requirements": [
-        "MASS",
-        "R",
-        "cluster",
-        "lattice",
-        "mgcv",
-        "permute"
-      ],
-      "Hash": "0087ee91f0844ce3ce4d0c0eaf85f8bf"
     },
     "viridis": {
       "Package": "viridis",

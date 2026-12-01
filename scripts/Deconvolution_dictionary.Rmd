@@ -20,7 +20,7 @@ Load subgroups
 ```{r}
 load("output/PBMC_validation/finotello_tpm.RData")
 counts.log.TPM = log2(finotello_tpm + 1)
-load("output/PBMC_validation/subgroups_finotello.RData")
+load("output/PBMC_validation/subgroups_finotello.RData") # saved by Validation_PBMC.qmd
 ```
 
 Align sample names to GSM IDs used in subgroups_finotello
@@ -38,13 +38,14 @@ colnames(counts.log.TPM) <- gsm_map[colnames(counts.log.TPM)]
 Pathway activity computation
 ```{r}
 library(CellTFusion)
-universe = read.csv("output/Pathways_collection_PROGENy.csv", row.names = 1)
-pathways = compute.pathway.activity(counts.log.TPM, paths = universe)
+universe = read.csv("input/Pathways_collection_PROGENy.csv", row.names = 1)
+pathways = compute.pathway.activity(counts.log.TPM, paths = universe, file_name = "Finotello")
+file.rename("Results/Pathway_matrix_PROGENy_Finotello.csv", "output/PBMC_validation/Pathway_matrix_PROGENy_Finotello.csv")
 ```
 
 Subgroups characterization
 ```{r}
-compute.subgroup.pathways(subgroups_finotello, pathways, pval = 0.05)
+compute.subgroup.pathways(subgroups_finotello, pathways, pval = 0.05, file_name = "Finotello")
 ```
 
 

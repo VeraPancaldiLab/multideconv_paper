@@ -3,3 +3,8 @@
 .RData
 .Ruserdata
 .Renviron
+
+# Large single-cell inputs (>100 MB, GitHub limit)
+input/Vanderbilt_scRNA/*.RData
+input/Vanderbilt_scRNA/*.h5seurat
+input/Zilionis_scRNA/*.RData

@@ -10,80 +10,162 @@ Set up environment
 here::i_am("scripts/Deconvolution_Vanderbilt.Rmd")
 knitr::opts_knit$set(root.dir = here::here())
 library(multideconv)
-#library(Seurat)
+library(Seurat)
+library(SeuratDisk) # LoadH5Seurat()
 library(dplyr)
 library(DeconRNASeq)
 library(ggplot2)
-#library(SeuratDisk)
 set.seed(123) #For reproducibility
+```
+
+Slow steps (pseudobulk, deconvolution, ground truth) are cached in output/: delete a file to recompute it.
+The raw single-cell object and the metacells (Metacells_Vanderbilt.Rmd) are only needed when a cache file is missing.
+```{r paths}
+sc_file          <- "input/Vanderbilt_scRNA/all_samples.h5seurat" # raw scRNAseq (Senosain et al. 2023), not available locally
+metacells_file   <- "input/Vanderbilt_scRNA/Metacells_Vanderbilt.RData" # Metacells_Vanderbilt.Rmd (1.8 GB, not tracked by git)
+pseudobulk_file  <- "output/Vanderbilt/Pseudobulk_Vanderbilt.csv"
+deconv_file      <- "output/Vanderbilt/Deconvolution_Pseudobulk.csv"
+groundtruth_file <- "output/Vanderbilt/Cells_groundtruth_Vanderbilt.csv"
 ```
 
 Load input
 ```{r}
-single.cell.data = LoadH5Seurat("~/Downloads/Vanderbilt_scRNA/all_samples.h5seurat",  assays = "RNA")
-single.cell.data@meta.data$sample = paste0("Sample_", single.cell.data@meta.data$sample)
-load("~/Downloads/Vanderbilt_scRNA/Metacells_Vanderbilt.RData") #Load metacells
+if (!all(file.exists(c(deconv_file, groundtruth_file)))) {
+  single.cell.data = LoadH5Seurat(sc_file, assays = "RNA")
+  single.cell.data@meta.data$sample = paste0("Sample_", single.cell.data@meta.data$sample)
+  load(metacells_file) # metacells, cell_type_hvg
+}
 ```
 
 Rename cells to match nomenclature (avoid spaces!)
 ```{r}
-single.cell.data@meta.data <- single.cell.data@meta.data %>%
-  mutate(annotated_ct = recode(annotated_ct,
-                               "B cells" = "B.cells",
-                               "CD4+ T cells" = "CD4.cells",
-                               "CD8+ T cells" = "CD8.cells",
-                               "Endothelial cells" = "Endothelial",
-                               "Epithelial/Cancer" = "Cancer",
-                               "Mast cells" = "Mast.cells",
-                               "Mural cells" = "Mural.cells",
-                               "Myeloid cells" = "Myeloid.cells",
-                               "NK cells" = "NK.cells",
-                               "Plasma B cells" = "Plasma",
-                               "T cells proliferative" = "T.cells.proliferative",
-                               "T helper cells" = "T.cells.helper",
-                               "T reg. cells" = "T.cells.regulatory"))
+if (exists("single.cell.data")) {
+  single.cell.data@meta.data <- single.cell.data@meta.data %>%
+    mutate(annotated_ct = recode(annotated_ct,
+                                 "B cells" = "B.cells",
+                                 "CD4+ T cells" = "CD4.cells",
+                                 "CD8+ T cells" = "CD8.cells",
+                                 "Endothelial cells" = "Endothelial",
+                                 "Epithelial/Cancer" = "Cancer",
+                                 "Mast cells" = "Mast.cells",
+                                 "Mural cells" = "Mural.cells",
+                                 "Myeloid cells" = "Myeloid.cells",
+                                 "NK cells" = "NK.cells",
+                                 "Plasma B cells" = "Plasma",
+                                 "T cells proliferative" = "T.cells.proliferative",
+                                 "T helper cells" = "T.cells.helper",
+                                 "T reg. cells" = "T.cells.regulatory"))
+}
 ```
 
-Create pseudobulk from metacells
+Create pseudobulk: sum of all cells of each sample
 ```{r}
-#bulk_data = create_sc_pseudobulk(single.cell.data, cells_labels = "annotated_ct", sample_labels = "sample", file_name = "Pseudobulk_sc")
-bulk_data = read.csv("~/Downloads/Vanderbilt_scRNA/Pseudobulk_sc.csv", row.names = 1, sep = "\t")
+if (!file.exists(deconv_file)) { # only needed to compute the deconvolution
+  if (!file.exists(pseudobulk_file)) {
+    bulk_data = create_sc_pseudobulk(single.cell.data, cells_labels = "annotated_ct", sample_labels = "sample", file_name = "Pseudobulk_sc")
+    file.rename("Results/Pseudobulk_sc.csv", pseudobulk_file)
+  }
+  bulk_data = read.csv(pseudobulk_file, row.names = 1, check.names = FALSE)
+}
 ```
 
-Create signatures from metacells
+Create signatures from metacells (DWLS, CIBERSORTx, MOMF and BSeqsc, the default methods)
 ```{r}
-signatures = create_sc_signatures(metacells@assays$RNA@counts, metacells@meta.data, 
-                                 "annotated_ct", "sample", 
-                                  credentials.mail = Sys.getenv("CBSX_EMAIL"), 
-                                  credentials.token = Sys.getenv("CBSX_TOKEN"), 
-                                  bulk_rna = bulk_data, 
-                                  methods_sig = "CIBERSORTx",
-                                  name_signature = "Vanderbilt")
+if (!file.exists(deconv_file)) {
+  signatures = create_sc_signatures(metacells@assays$RNA@counts, metacells@meta.data,
+                                    "annotated_ct", "sample",
+                                    credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                    credentials.token = Sys.getenv("CBSX_TOKEN"),
+                                    bulk_rna = bulk_data,
+                                    name_signature = "Vanderbilt")
+}
 ```
 
-Deconvolution all without signature creation
+Deconvolution: first generation methods with all signatures (including the new Vanderbilt ones) + second generation methods with the metacells as reference
 ```{r}
-deconv = compute.deconvolution(bulk_data, normalized = F, 
-                               credentials.mail = Sys.getenv("CBSX_EMAIL"), 
-                               credentials.token = Sys.getenv("CBSX_TOKEN"),
-                               file_name = "Pseudobulk_Vanderbilt", create_signature = F,  sc_matrix = metacells@assays$RNA@counts, sc_metadata = metacells@meta.data, sc_deconv = T,
-                               cell_label = "annotated_ct", sample_label = "sample", workers = 2)
-#deconv = read.csv("output/Deconvolution_Pseudobulk.csv", row.names = 1)
+if (!file.exists(deconv_file)) {
+  deconv = compute.deconvolution(bulk_data, normalized = F,
+                                 credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                 credentials.token = Sys.getenv("CBSX_TOKEN"),
+                                 file_name = "Pseudobulk", create_signature = F, sc_matrix = metacells@assays$RNA@counts, sc_metadata = metacells@meta.data, sc_deconv = T,
+                                 cell_label = "annotated_ct", sample_label = "sample", workers = 2)
+  file.rename("Results/Deconvolution_Pseudobulk.csv", deconv_file)
+}
+deconv = read.csv(deconv_file, row.names = 1, check.names = FALSE)
 ```
 
 Benchmarking deconvolution
 
-Groundtruth
+Groundtruth: proportion of each annotated cell type per sample
 ```{r}
-tab <- table(single.cell.data@meta.data$sample, single.cell.data@meta.data$annotated_ct)
-cells_groundtruth <- as.data.frame.matrix(prop.table(tab, margin = 1))
-#cells_groundtruth = read.csv("output/Cells_groundtruth_Vanderbilt.csv", row.names = 1)
+if (!file.exists(groundtruth_file)) {
+  tab <- table(single.cell.data@meta.data$sample, single.cell.data@meta.data$annotated_ct)
+  write.csv(as.data.frame.matrix(prop.table(tab, margin = 1)), groundtruth_file)
+}
+cells_groundtruth = read.csv(groundtruth_file, row.names = 1, check.names = FALSE)
 ```
 
 Benchmark
 ```{r}
-deconv = deconv[,-grep("Quantiseq_uncharacterized_cell", colnames(deconv))]
+deconv = deconv[, !grepl("Quantiseq_uncharacterized_cell", colnames(deconv))]
 
 corr_matrix = compute.benchmark(deconv, cells_groundtruth, cells_extra = c("Mural.cells", "Myeloid.cells", "T.cells.proliferative"),
-                                corr_type = "pearson", scatter = F, pval = 0.05, file_name = "Vanderbilt", plot = T, height = 12, width = 12)
+                                corr_type = "spearman", scatter = F, pval = 0.05, file_name = "Signature_validation_Vanderbilt", plot = T, height = 12, width = 12)
+```
+
+Scatter plots of every method-signature combination vs the true proportions (one panel per combination, ordered as in the heatmap)
+```{r scatter-grid-vanderbilt}
+samples   <- rownames(cells_groundtruth)
+corr_ct   <- as.data.frame(corr_matrix)
+combo_ord <- names(sort(unlist(corr_ct["average", ]), decreasing = TRUE)) # same order as the benchmark heatmap
+
+plot_df_vand <- do.call(rbind, lapply(colnames(cells_groundtruth), function(ct) {
+  cols <- colnames(deconv)[endsWith(colnames(deconv), paste0("_", ct))]
+  do.call(rbind, lapply(cols, function(col) data.frame(
+    Combination = sub(paste0("_", ct), "", col, fixed = TRUE),
+    Cell_type   = ct,
+    Estimate    = deconv[samples, col],
+    Truth       = cells_groundtruth[samples, ct])))
+}))
+plot_df_vand <- plot_df_vand[plot_df_vand$Combination %in% combo_ord, ]
+plot_df_vand$Combination <- factor(plot_df_vand$Combination, levels = combo_ord)
+plot_df_vand$Cell_type   <- factor(plot_df_vand$Cell_type, levels = colnames(cells_groundtruth))
+
+# Spearman r and p-value per cell type in each panel, one line per cell type in its colour
+stats_vand <- plot_df_vand %>%
+  group_by(Combination, Cell_type) %>%
+  summarise(
+    r = suppressWarnings(cor(Estimate, Truth, method = "spearman")),
+    p = tryCatch(suppressWarnings(cor.test(Estimate, Truth, method = "spearman", exact = FALSE)$p.value),
+                 error = function(e) NA),
+    .groups = "drop") %>%
+  group_by(Combination) %>%
+  mutate(line  = row_number(),
+         label = sprintf("r = %.2f, p = %.2g", r, p)) %>%
+  ungroup()
+
+ncol_vand   <- 6
+n_rows_vand <- ceiling(nlevels(plot_df_vand$Combination) / ncol_vand)
+ct_colours  <- setNames(c(RColorBrewer::brewer.pal(8, "Dark2"), RColorBrewer::brewer.pal(9, "Set1")[c(1:5, 7)]), # Set1 without its pale yellow
+                        colnames(cells_groundtruth))
+
+p_vand <- ggplot(plot_df_vand, aes(x = Truth, y = Estimate, colour = Cell_type)) +
+  geom_point(size = 1.2, alpha = 0.85) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.4) + # one line per cell type
+  geom_text(data = stats_vand, aes(label = label, colour = Cell_type, vjust = 1.3 * line),
+            x = -Inf, y = Inf, hjust = -0.05, size = 1.8, inherit.aes = FALSE, show.legend = FALSE) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 1.6))) + # room for up to 14 label lines above the points
+  facet_wrap(~ Combination, scales = "free", ncol = ncol_vand) +
+  scale_colour_manual(values = ct_colours, name = NULL) +
+  labs(title = "Signature validation (Vanderbilt pseudobulk) - Spearman",
+       x = "True cell proportions (scRNAseq annotation)", y = "Estimated cell proportions") +
+  theme_classic(base_size = 9) +
+  theme(strip.background = element_blank(),
+        strip.text = element_text(face = "bold", size = 7),
+        legend.position = "bottom") +
+  guides(colour = guide_legend(nrow = 2, override.aes = list(size = 2.5)))
+
+p_vand
+ggsave("Results/Scatter_grid_Signature_validation_Vanderbilt.pdf", p_vand,
+       width = 2.8 * ncol_vand, height = 2.6 * n_rows_vand + 1, limitsize = FALSE)
 ```

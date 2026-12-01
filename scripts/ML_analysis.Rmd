@@ -21,44 +21,87 @@ set.seed(123)
 
 Load input — six melanoma cohorts
 ```{r}
-lnames <- load("~/Documents/CellTFusion_paper/input/Melanoma/Input/dataInput_Melanoma.RData")
+lnames <- load("input/Melanoma/dataInput_Melanoma.RData")
 # provides: counts, traitData (columns: Response, Cohort)
 # 6 cohorts: Hugo, MGH, Riaz, Van_allen, Gide, Liu
 ```
 
-Compute deconvolution from counts
+Compute deconvolution (cached in output/: delete the file to recompute it)
 ```{r}
-# deconv <- compute.deconvolution(
-#   raw.counts        = counts,
-#   normalized        = FALSE,
-#   credentials.mail  = Sys.getenv("CBSX_EMAIL"),
-#   credentials.token = Sys.getenv("CBSX_TOKEN"),
-#   doParallel = TRUE,
-#   workers = 2,
-#   file_name = "Melanoma"
-# )
-deconv = read.csv("output/Deconvolution_Melanoma.csv", row.names = 1)
-```
-
-Filter deconvolution features (zero / low-variance)
-```{r}
-filter_features <- function(mat) {
-  mat <- mat[, colSums(mat == 0, na.rm = TRUE) < round(0.9 * nrow(mat)), drop = FALSE]
-  vars <- apply(mat, 2, var)
-  mat[, vars >= summary(vars)[[2]], drop = FALSE]
+# counts holds log2(TPM + 1) values (per-cohort *_log2TPM.txt files): deconvolution needs linear TPM
+deconv_file <- "output/Melanoma/Deconvolution_Melanoma.csv"
+if (!file.exists(deconv_file)) {
+  tpm <- 2^counts - 1
+  deconv <- compute.deconvolution(
+    raw.counts        = tpm,
+    normalized        = FALSE, # already TPM
+    credentials.mail  = Sys.getenv("CBSX_EMAIL"),
+    credentials.token = Sys.getenv("CBSX_TOKEN"),
+    doParallel        = TRUE,
+    workers           = 2,
+    file_name         = "Melanoma"
+  )
+  file.rename("Results/Deconvolution_Melanoma.csv", deconv_file)
 }
+deconv = read.csv(deconv_file, row.names = 1, check.names = FALSE)
 
 shared_samples <- intersect(rownames(deconv), rownames(traitData))
-deconv_filt    <- filter_features(deconv[shared_samples, , drop = FALSE])
+deconv         <- deconv[shared_samples, , drop = FALSE]
 traitData      <- traitData[shared_samples, , drop = FALSE]
+dir.create("output/Melanoma/ML_models", showWarnings = FALSE)
+```
+
+Feature filtering: the same unsupervised filters for all feature sets, learned on the training samples of each fold.
+For the subgroups they are applied by multideconv inside prepare_multideconv_folds(); for the raw deconvolution and
+the individual methods, prepare_filter_folds() applies the same multideconv filters (features with >= 90% zeros,
+then coefficient of variation < 0.1) and keeps the features individually. pipeML's own preprocessing (near-zero
+variance and correlated features) is then applied to every feature set.
+```{r}
+filter_deconv_features <- function(mat, zero_thr = 0.9, cv_thr = 0.1) {
+  mat <- mat[, colSums(mat == 0, na.rm = TRUE) < round(zero_thr * nrow(mat)), drop = FALSE]
+  multideconv:::remove_low_variance(mat, cv_thr = cv_thr)[[1]] # same filters as compute.deconvolution.analysis()
+}
+
+# Fold construction function for pipeML (same interface as multideconv::prepare_multideconv_folds)
+prepare_filter_folds <- function(data, folds = NULL, bestune = NULL, ncores = NULL, zero_thr = 0.9, cv_thr = 0.1) {
+  target   <- data$target
+  features <- data[, setdiff(colnames(data), "target"), drop = FALSE]
+
+  # Final model: filters learned on all training samples
+  if (!is.null(bestune)) {
+    kept <- colnames(filter_deconv_features(features, zero_thr, cv_thr))
+    return(list(cbind(features[, kept, drop = FALSE], target = target), list(features = kept), bestune))
+  }
+
+  # Cross-validation: filters learned on the training samples of each fold
+  fold_names <- if (is.null(names(folds))) paste0("Fold", seq_along(folds)) else names(folds)
+  processed_folds <- lapply(seq_along(folds), function(i) {
+    train_idx <- folds[[i]]
+    test_idx  <- setdiff(seq_len(nrow(features)), train_idx)
+    kept      <- colnames(filter_deconv_features(features[train_idx, , drop = FALSE], zero_thr, cv_thr))
+    list(train_data = cbind(features[train_idx, kept, drop = FALSE], target = target[train_idx]),
+         test_data  = features[test_idx, kept, drop = FALSE],
+         obs_test   = target[test_idx],
+         rowIndex   = test_idx,
+         fold_name  = fold_names[i])
+  })
+
+  # pipeML reads back every Results/fold_*.rds
+  dir.create("Results", showWarnings = FALSE)
+  file.remove(list.files("Results", pattern = "^fold_.*\\.rds$", full.names = TRUE))
+  for (i in seq_along(processed_folds)) {
+    saveRDS(processed_folds[[i]], file = file.path("Results", paste0("fold_", fold_names[i], ".rds")))
+  }
+  invisible(processed_folds)
+}
 ```
 
 LODO analysis — Raw deconvolution
 ```{r}
 for (cohort in unique(traitData$Cohort)) {
 
-  pred_file  <- file.path(paste0("output/ML_pred_Deconvolution_out_",  cohort, ".rds"))
-  model_file <- file.path(paste0("output/ML_model_Deconvolution_out_", cohort, ".rds"))
+  pred_file  <- file.path(paste0("output/Melanoma/ML_models/ML_pred_Deconvolution_out_",  cohort, ".rds"))
+  model_file <- file.path(paste0("output/Melanoma/ML_models/ML_model_Deconvolution_out_", cohort, ".rds"))
 
   if (file.exists(pred_file) && file.exists(model_file)) {
     message("Skipping (already computed): Deconvolution / ", cohort)
@@ -68,27 +111,28 @@ for (cohort in unique(traitData$Cohort)) {
   traitData_test  <- traitData %>% filter(Cohort == cohort)
   traitData_train <- traitData %>% filter(Cohort != cohort)
 
-  features_train <- deconv_filt[rownames(traitData_train), , drop = FALSE]
-  features_test  <- deconv_filt[rownames(traitData_test),  , drop = FALSE]
+  features_train <- deconv[rownames(traitData_train), , drop = FALSE]
+  features_test  <- deconv[rownames(traitData_test),  , drop = FALSE]
 
   res <- compute_features.training.ML(
-    features_train = features_train,
-    target_var     = factor(ifelse(traitData_train$Response == "NR", "NR", "R"), levels = c("R", "NR")),
-    task_type      = "classification",
-    trait.positive = "R",
-    metric         = "AUROC",
-    stack          = FALSE,
-    k_folds        = 5,
-    n_rep          = 10,
-    LODO           = TRUE,
-    batch_var      = traitData_train$Cohort,
-    file_name      = paste0("ML_Deconvolution_out_", cohort),
-    return         = TRUE
+    features_train               = features_train,
+    target_var                   = factor(ifelse(traitData_train$Response == "NR", "NR", "R"), levels = c("R", "NR")),
+    task_type                    = "classification",
+    trait.positive               = "R",
+    metric                       = "AUROC",
+    k_folds                      = 5,
+    n_rep                        = 10,
+    LODO                         = TRUE,
+    batch_var                    = traitData_train$Cohort,
+    file_name                    = paste0("ML_Deconvolution_out_", cohort),
+    return                       = TRUE,
+    fold_construction_fun        = prepare_filter_folds,
+    fold_construction_args_fixed = list(zero_thr = 0.9, cv_thr = 0.1)
   )
 
   pred <- compute_prediction(
     model          = res$Model,
-    test_data      = features_test,
+    test_data      = features_test[, res$Custom_output$features, drop = FALSE],
     target_var     = factor(ifelse(traitData_test$Response == "NR", "NR", "R"), levels = c("R", "NR")),
     task_type      = "classification",
     trait.positive = "R",
@@ -104,8 +148,8 @@ LODO analysis — Subgroups (fold-wise to avoid leakage)
 ```{r}
 for (cohort in unique(traitData$Cohort)) {
 
-  pred_file  <- file.path(paste0("output/ML_pred_Subgroups_out_",  cohort, ".rds"))
-  model_file <- file.path(paste0("output/ML_model_Subgroups_out_", cohort, ".rds"))
+  pred_file  <- file.path(paste0("output/Melanoma/ML_models/ML_pred_Subgroups_out_",  cohort, ".rds"))
+  model_file <- file.path(paste0("output/Melanoma/ML_models/ML_model_Subgroups_out_", cohort, ".rds"))
 
   if (file.exists(pred_file) && file.exists(model_file)) {
     message("Skipping (already computed): Subgroups / ", cohort)
@@ -124,7 +168,6 @@ for (cohort in unique(traitData$Cohort)) {
     task_type                      = "classification",
     trait.positive                 = "R",
     metric                         = "AUROC",
-    stack                          = FALSE,
     k_folds                        = 5,
     n_rep                          = 10,
     LODO                           = TRUE,
@@ -132,7 +175,7 @@ for (cohort in unique(traitData$Cohort)) {
     file_name                      = paste0("ML_Subgroups_out_", cohort),
     return                         = TRUE,
     fold_construction_fun          = prepare_multideconv_folds,
-    fold_construction_args_fixed   = list(cells_extra = NULL, batch = traitData_train$Cohort),
+    fold_construction_args_fixed   = list(cells_extra = NULL, batch = traitData_train$Cohort, zero_thr = 0.9, cv_thr = 0.1),
     fold_construction_args_tunable = NULL
   )
 
@@ -157,14 +200,14 @@ LODO analysis — Individual deconvolution methods
 individual_methods <- c("Quantiseq", "DeconRNASeq", "Epidish", "DWLS", "CBSX")
 
 for (method in individual_methods) {
-  method_cols <- grep(paste0("^", method, "_"), colnames(deconv_filt), value = TRUE)
+  method_cols <- grep(paste0("^", method, "_"), colnames(deconv), value = TRUE)
   if (length(method_cols) == 0) next
-  mat_method <- filter_features(deconv_filt[, method_cols, drop = FALSE])
+  mat_method <- deconv[, method_cols, drop = FALSE]
 
   for (cohort in unique(traitData$Cohort)) {
 
-    pred_file  <- file.path(paste0("output/ML_pred_",  method, "_out_", cohort, ".rds"))
-    model_file <- file.path(paste0("output/ML_model_", method, "_out_", cohort, ".rds"))
+    pred_file  <- file.path(paste0("output/Melanoma/ML_models/ML_pred_",  method, "_out_", cohort, ".rds"))
+    model_file <- file.path(paste0("output/Melanoma/ML_models/ML_model_", method, "_out_", cohort, ".rds"))
 
     if (file.exists(pred_file) && file.exists(model_file)) {
       message("Skipping (already computed): ", method, " / ", cohort)
@@ -178,23 +221,24 @@ for (method in individual_methods) {
     features_test  <- mat_method[rownames(traitData_test),  , drop = FALSE]
 
     res <- compute_features.training.ML(
-      features_train = features_train,
-      target_var     = factor(ifelse(traitData_train$Response == "NR", "NR", "R"), levels = c("R", "NR")),
-      task_type      = "classification",
-      trait.positive = "R",
-      metric         = "AUROC",
-      stack          = FALSE,
-      k_folds        = 5,
-      n_rep          = 10,
-      LODO           = TRUE,
-      batch_var      = traitData_train$Cohort,
-      file_name      = paste0("ML_", method, "_out_", cohort),
-      return         = TRUE
+      features_train               = features_train,
+      target_var                   = factor(ifelse(traitData_train$Response == "NR", "NR", "R"), levels = c("R", "NR")),
+      task_type                    = "classification",
+      trait.positive               = "R",
+      metric                       = "AUROC",
+      k_folds                      = 5,
+      n_rep                        = 10,
+      LODO                         = TRUE,
+      batch_var                    = traitData_train$Cohort,
+      file_name                    = paste0("ML_", method, "_out_", cohort),
+      return                       = TRUE,
+      fold_construction_fun        = prepare_filter_folds,
+      fold_construction_args_fixed = list(zero_thr = 0.9, cv_thr = 0.1)
     )
 
     pred <- compute_prediction(
       model          = res$Model,
-      test_data      = features_test,
+      test_data      = features_test[, res$Custom_output$features, drop = FALSE],
       target_var     = factor(ifelse(traitData_test$Response == "NR", "NR", "R"), levels = c("R", "NR")),
       task_type      = "classification",
       trait.positive = "R",
@@ -215,12 +259,12 @@ cohort_names       <- unique(traitData$Cohort)
 
 results_ml <- lapply(setNames(ml_feature_names, ml_feature_names), function(feat) {
   lapply(setNames(cohort_names, cohort_names), function(cohort) {
-    pred_file <- file.path(paste0("output/ML_pred_", feat, "_out_", cohort, ".rds"))
+    pred_file <- file.path(paste0("output/Melanoma/ML_models/ML_pred_", feat, "_out_", cohort, ".rds"))
     list(Prediction = readRDS(pred_file))
   })
 })
 
-saveRDS(results_ml, file = file.path("output", "ML_results_Melanoma_LODO.rds"))
+saveRDS(results_ml, file = file.path("output/Melanoma/ML_models", "ML_results_Melanoma_LODO.rds"))
 ```
 
 Plot LODO results
@@ -229,7 +273,7 @@ require(ggplot2)
 require(forcats)
 require(purrr)
 
-results_ml <- readRDS(file.path("output", "ML_results_Melanoma_LODO.rds"))
+results_ml <- readRDS(file.path("output/Melanoma/ML_models", "ML_results_Melanoma_LODO.rds"))
 
 df_perf <- purrr::imap_dfr(
   results_ml,
@@ -311,7 +355,7 @@ print(p_heat)
 CV resampling comparison (pooled across LODO cohorts)
 ```{r}
 load_cv_auroc <- function(pattern, feature) {
-  files <- list.files("output/", pattern = pattern, full.names = TRUE)
+  files <- list.files("output/Melanoma/ML_models/", pattern = pattern, full.names = TRUE)
   purrr::map_dfr(files, function(f) {
     m <- readRDS(f)
     tibble::tibble(Feature = feature, AUROC = m$resample$AUROC)

@@ -17,26 +17,38 @@ library(dplyr)
 library(multideconv)
 ```
 
-Load object
+Deconvolution multideconv pseudobulk (output of Deconvolution_Zilionis.Rmd)
 ```{r}
-load("~/Downloads/Zilionis_scRNA/Metacells_Zilionis.RData")
+deconv_multideconv = read.csv("output/Zilionis/Deconvolution_Pseudobulk_Zilionis.csv", row.names = 1, check.names = FALSE)
+deconv_multideconv = deconv_multideconv[, !grepl("Zilionis", colnames(deconv_multideconv))] # signatures/references built from this same scRNAseq
+# This deconvolution was computed with an older multideconv: Tregs were named T.cells.regulatory and total T cells
+# (Tcells) were a default cell type. multideconv 0.2.0 uses CD4.regulatory/CD4.non.regulatory and discards
+# unknown cell type names, so Tcells is passed in cells_extra
+colnames(deconv_multideconv) = sub("_T\\.cells\\.(non\\.)?regulatory$", "_CD4.\\1regulatory", colnames(deconv_multideconv))
+deconv_subgroups = multideconv::compute.deconvolution.analysis(deconv_multideconv, corr = 0.7, corr_type = "spearman",
+                                                               cells_extra = "Tcells")
+deconv_sub = deconv_subgroups[["Deconvolution matrix"]]
 ```
 
-Load pseudobulk
+Groundtruth: proportion of each cell type (Zilionis 'general' annotation) per patient, computed from all cells
+(Deconvolution_Zilionis.Rmd)
 ```{r}
-pseudobulk = read.csv("../LungPredict_DC_paper/input/pseudobulk_Zilionis.csv", row.names = 1, sep = "\t")
+cells_groundtruth = read.csv("output/Zilionis/Cells_groundtruth_Zilionis.csv", row.names = 1, check.names = FALSE)
 ```
 
-Load deconvolution 
+Benchmark subgroups performance
 ```{r}
-deconv_multideconv = read.csv("../LungPredict_DC_paper/input/Deconvolution_Zilionis_pseudobulk.csv", row.names = 1)
-deconv_multideconv = deconv_multideconv[,-grep("Zilionis", colnames(deconv_multideconv))]
+corr_matrix_subgroups = compute.benchmark(deconv_sub, cells_groundtruth, cells_extra = "Tcells",
+                                          corr_type = "spearman", scatter = F, pval = 0.05,
+                                          plot = T, file_name = "Subgroups_validation_Zilionis",
+                                          height = 8, width = 10)
 ```
 
-Deconvolution multideconv pseudobulk
+Benchmark multideconv vs public methods
+
+Load pseudobulk (TPM, output of Deconvolution_Zilionis.Rmd), input of Consensus TME and Decosus
 ```{r}
-deconv_subgroups = multideconv::compute.deconvolution.analysis(deconv_multideconv)
-colnames(deconv_subgroups[[1]]) = paste0("multideconv_", colnames(deconv_subgroups[[1]]))
+pseudobulk = read.csv("output/Zilionis/Pseudobulk_Zilionis.csv", row.names = 1, check.names = FALSE)
 ```
 
 Consensus TME
@@ -47,8 +59,10 @@ colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "M
 colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "NK_cells", "NK.cells")
 colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "T_cells_CD4", "CD4.cells")
 colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "T_cells_CD8", "CD8.cells")
-colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "T_regulatory_cells", "T.cells.regulatory")
+colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "T_regulatory_cells", "CD4.regulatory")
 colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "Plasma_cells", "Plasma")
+colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "Dendritic_cells", "Dendritic.cells")
+colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "^Macrophages$", "Macrophages.cells")
 colnames(deconv_consensus) = paste0("Consensus_", colnames(deconv_consensus))
 ```
 
@@ -61,7 +75,7 @@ colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "B\\.cell_consensus", "B.cells")
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "NK\\.cell_consensus", "NK.cells")
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "T\\.cell\\.CD8\\+_consensus", "CD8.cells")
-colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "T\\.cell\\.regulatory\\.\\(Tregs\\)_consensus", "T.cells.regulatory")
+colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "T\\.cell\\.regulatory\\.\\(Tregs\\)_consensus", "CD4.regulatory")
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "Cancer\\.associated\\.fibroblast_consensus", "CAF")
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "Macrophage\\_consensus", "Macrophages.cells")
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "Monocyte\\_consensus", "Monocytes")
@@ -70,30 +84,15 @@ colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "
 colnames(deconv_decosus) = paste0("Decosus_", colnames(deconv_decosus))
 ```
 
-Benchmarking deconvolution
-
-Groundtruth
-```{r}
-tab <- table(metacells@meta.data$Patient, metacells@meta.data$new_annotation)
-cells_groundtruth <- as.data.frame.matrix(prop.table(tab, margin = 1))
-```
-
-Benchmark multideconv vs public methods
+Benchmark: multideconv (best feature per cell type) vs Consensus TME and Decosus
 ```{r}
 source("scripts/benchmark_function.R")
-data = cbind(deconv_subgroups[[1]], deconv_consensus, deconv_decosus)
-corr_matrix = benchmarking_deconvolution(data, cells_groundtruth,
-                                         include_combinations = c("multideconv", "Decosus", "Consensus"),
-                                         corr_type = "pearson", scatter = F, pval = 0.05,
-                                         file_name = "Zilionis_benchmark", height = 5, width = 10)
-```
-
-Benchmark subgroups performance
-```{r}
-# compute.benchmark now handles subgroup column renaming automatically —
-# no need to subset to Subgroup columns or hardcode include_combinations.
-corr_matrix_subgroups = compute.benchmark(deconv_subgroups[[1]], cells_groundtruth,
-                                          corr_type = "pearson", scatter = F, pval = 0.05,
-                                          plot = T, file_name = "Zilionis_Subgroups",
-                                          height = 5, width = 10)
+bench_zilionis = benchmarking_deconvolution(multideconv = deconv_sub,
+                                            others = cbind(deconv_consensus, deconv_decosus),
+                                            groundtruth = cells_groundtruth,
+                                            cells_extra = "Tcells",
+                                            corr_type = "spearman", pval = 0.05,
+                                            file_name = "Zilionis_benchmark", height = 4, width = 9)
+bench_zilionis$correlation
+bench_zilionis$best_features
 ```

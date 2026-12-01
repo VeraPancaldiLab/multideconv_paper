@@ -5,11 +5,6 @@ date: "2025-06-16"
 output: html_document
 ---
 
-```{r setup, include=FALSE}
-here::i_am("scripts/Benchmark_Vanderbilt.Rmd")
-knitr::opts_knit$set(root.dir = here::here())
-```
-
 Load libraries
 ```{r}
 library(Decosus)
@@ -17,17 +12,39 @@ library(dplyr)
 library(multideconv)
 ```
 
-Load pseudobulk
+Deconvolution multideconv pseudobulk (output of Deconvolution_Vanderbilt.Rmd)
 ```{r}
-pseudobulk = read.csv("output/Pseudobulk_sc.csv", row.names = 1, sep = "\t")
+deconv_multideconv = read.csv("output/Vanderbilt/Deconvolution_Pseudobulk.csv", row.names = 1, check.names = FALSE)
+deconv_multideconv = deconv_multideconv[, !grepl("Vanderbilt", colnames(deconv_multideconv))] # signatures/references built from this same scRNAseq
+# This deconvolution was computed with an older multideconv that named Tregs T.cells.regulatory;
+# multideconv 0.2.0 uses CD4.regulatory/CD4.non.regulatory and discards unknown cell type names
+colnames(deconv_multideconv) = sub("_T\\.cells\\.(non\\.)?regulatory$", "_CD4.\\1regulatory", colnames(deconv_multideconv))
+deconv_subgroups = multideconv::compute.deconvolution.analysis(deconv_multideconv, corr = 0.7, corr_type = "spearman",
+                                                               cells_extra = c("Mural.cells", "Myeloid.cells", "T.cells.proliferative", "Plasma"))
+deconv_sub = deconv_subgroups[["Deconvolution matrix"]]
 ```
 
-Deconvolution multideconv pseudobulk
+Groundtruth
 ```{r}
-deconv_multideconv = read.csv("output/Deconvolution_Pseudobulk.csv", row.names = 1)
-deconv_multideconv = deconv_multideconv[,-grep("Vanderbilt", colnames(deconv_multideconv))]
-deconv_subgroups = multideconv::compute.deconvolution.analysis(deconv_multideconv, cells_extra = c("Mural.cells", "Myeloid.cells", "T.cells.proliferative", "Plasma"))
-colnames(deconv_subgroups[[1]]) = paste0("multideconv_", colnames(deconv_subgroups[[1]]))
+cells_groundtruth = read.csv("output/Vanderbilt/Cells_groundtruth_Vanderbilt.csv", row.names = 1, check.names = FALSE)
+colnames(cells_groundtruth)[colnames(cells_groundtruth) == "T.cells.regulatory"] = "CD4.regulatory" # multideconv 0.2.0 name
+```
+
+Benchmark subgroups performance
+```{r}
+corr_matrix_subgroups = compute.benchmark(deconv_sub, cells_groundtruth,
+                                          cells_extra = c("Mural.cells", "Myeloid.cells",
+                                                          "T.cells.proliferative", "Plasma"),
+                                          corr_type = "spearman", scatter = F, pval = 0.05,
+                                          plot = T, file_name = "Subgroups_validation_Vanderbilt",
+                                          height = 8, width = 10)
+```
+
+Benchmark multideconv vs public methods
+
+Load pseudobulk (TPM, output of Deconvolution_Vanderbilt.Rmd), input of Consensus TME and Decosus
+```{r}
+pseudobulk = read.csv("output/Vanderbilt/Pseudobulk_Vanderbilt.csv", row.names = 1, check.names = FALSE)
 ```
 
 Consensus TME
@@ -38,8 +55,10 @@ colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "M
 colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "NK_cells", "NK.cells")
 colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "T_cells_CD4", "CD4.cells")
 colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "T_cells_CD8", "CD8.cells")
-colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "T_regulatory_cells", "T.cells.regulatory")
+colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "T_regulatory_cells", "CD4.regulatory")
 colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "Plasma_cells", "Plasma")
+colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "Dendritic_cells", "Dendritic.cells")
+colnames(deconv_consensus) = stringr::str_replace(colnames(deconv_consensus), "^Macrophages$", "Macrophages.cells")
 colnames(deconv_consensus) = paste0("Consensus_", colnames(deconv_consensus))
 ```
 
@@ -52,7 +71,7 @@ colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "B\\.cell_consensus", "B.cells")
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "NK\\.cell_consensus", "NK.cells")
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "T\\.cell\\.CD8\\+_consensus", "CD8.cells")
-colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "T\\.cell\\.regulatory\\.\\(Tregs\\)_consensus", "T.cells.regulatory")
+colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "T\\.cell\\.regulatory\\.\\(Tregs\\)_consensus", "CD4.regulatory")
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "Cancer\\.associated\\.fibroblast_consensus", "CAF")
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "Macrophage\\_consensus", "Macrophages.cells")
 colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "Monocyte\\_consensus", "Monocytes")
@@ -61,32 +80,15 @@ colnames(deconv_decosus) <- stringr::str_replace_all(colnames(deconv_decosus), "
 colnames(deconv_decosus) = paste0("Decosus_", colnames(deconv_decosus))
 ```
 
-Benchmarking deconvolution
-
-Groundtruth
-```{r}
-cells_groundtruth = read.csv("output/Cells_groundtruth_Vanderbilt.csv", row.names = 1)
-```
-
-Benchmark multideconv vs public methods
+Benchmark: multideconv (best feature per cell type) vs Consensus TME and Decosus
 ```{r}
 source("scripts/benchmark_function.R")
-data = cbind(deconv_subgroups[[1]], deconv_consensus, deconv_decosus)
-corr_matrix = benchmarking_deconvolution(data, cells_groundtruth,
-                                         include_combinations = c("multideconv", "Decosus", "Consensus"),
-                                         corr_type = "pearson", scatter = F, pval = 0.05,
-                                         file_name = "Vanderbilt_benchmark", height = 5, width = 10)
+bench_vanderbilt = benchmarking_deconvolution(multideconv = deconv_sub,
+                                              others = cbind(deconv_consensus, deconv_decosus),
+                                              groundtruth = cells_groundtruth,
+                                              cells_extra = c("Mural.cells", "Myeloid.cells", "T.cells.proliferative", "Plasma"),
+                                              corr_type = "spearman", pval = 0.05,
+                                              file_name = "Vanderbilt_benchmark", height = 4, width = 9)
+bench_vanderbilt$correlation
+bench_vanderbilt$best_features
 ```
-
-Benchmark subgroups performance
-```{r}
-# compute.benchmark now handles subgroup column renaming automatically —
-# no need to split singletons/subgroups or hardcode include_combinations.
-corr_matrix_subgroups = compute.benchmark(deconv_subgroups[[1]], cells_groundtruth,
-                                          cells_extra = c("Mural.cells", "Myeloid.cells",
-                                                          "T.cells.proliferative", "Plasma"),
-                                          corr_type = "pearson", scatter = F, pval = 0.05,
-                                          plot = T, file_name = "Vanderbilt_Subgroups",
-                                          height = 8, width = 10)
-```
-

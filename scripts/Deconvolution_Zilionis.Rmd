@@ -11,73 +11,105 @@ knitr::opts_knit$set(root.dir = here::here())
 library(multideconv)
 library(Seurat)
 library(dplyr)
-library(SeuratDisk)
 set.seed(123) #For reproducibility
+```
+
+Slow steps (pseudobulk, deconvolution, ground truth) are cached in output/: delete a file to recompute it.
+The single-cell object and the metacells (Metacells_Zilionis.Rmd) are only needed when a cache file is missing.
+```{r paths}
+sc_file          <- "input/Zilionis_scRNA/Zilionis_scRNAseq.RData"  # seurat_object (257 MB, not tracked by git)
+metacells_file   <- "input/Zilionis_scRNA/Metacells_Zilionis.RData" # Metacells_Zilionis.Rmd (1 GB, not tracked by git)
+pseudobulk_file  <- "output/Zilionis/Pseudobulk_Zilionis.csv"
+deconv_file      <- "output/Zilionis/Deconvolution_Pseudobulk_Zilionis.csv"
+groundtruth_file <- "output/Zilionis/Cells_groundtruth_Zilionis.csv"
 ```
 
 Load input
 ```{r}
-load("~/Downloads/Zilionis_scRNA/Zilionis_scRNAseq.RData")
-load("~/Downloads/Zilionis_scRNA/Metacells_Zilionis.RData") #Load metacells
+if (!all(file.exists(c(deconv_file, groundtruth_file)))) {
+  load(sc_file) # seurat_object
+}
+if (!file.exists(deconv_file)) {
+  load(metacells_file) # metacells
+}
 ```
 
 Rename cells to match nomenclature (avoid spaces!)
 ```{r}
-seurat_object@meta.data <- seurat_object@meta.data %>%
-  dplyr::mutate(Most.likely.LM22.cell.type = dplyr::recode(Most.likely.LM22.cell.type,
-                                                           "B cells memory" = "B.memory",
-                                                           "B cells naive" = "B.naive",
-                                                           "Macrophages M0" = "Macrophages.M0",
-                                                           "Macrophages M1" = "Macrophages.M1",
-                                                           "Macrophages M2" = "Macrophages.M2",
-                                                           "Mast cells activated" = "Mast.activated",
-                                                           "Mast cells resting" = "Mast.resting",
-                                                           "Dendritic cells activated" = "Dendritic.cells.activated",
-                                                           "Dendritic cells resting" = "Dendritic.cells.resting",
-                                                           "NK cells activated" = "NK.activated",
-                                                           "NK cells activated" = "NK.activated",
-                                                           "T cells CD4 memory activated" = "CD4.memory.activated",
-                                                           "T cells CD4 memory resting" = "CD4.memory.resting",
-                                                           "T cells CD8" = "CD8.cells",
-                                                           "T cells follicular helper" = "T.cells.helper",
-                                                           "T cells regulatory (Tregs)" = "T.cells.regulatory",
-                                                           "Plasma cells" = "Plasma"))
+if (exists("seurat_object")) {
+  seurat_object@meta.data <- seurat_object@meta.data %>%
+    dplyr::mutate(Most.likely.LM22.cell.type = dplyr::recode(Most.likely.LM22.cell.type,
+                                                             "B cells memory" = "B.memory",
+                                                             "B cells naive" = "B.naive",
+                                                             "Macrophages M0" = "Macrophages.M0",
+                                                             "Macrophages M1" = "Macrophages.M1",
+                                                             "Macrophages M2" = "Macrophages.M2",
+                                                             "Mast cells activated" = "Mast.activated",
+                                                             "Mast cells resting" = "Mast.resting",
+                                                             "Dendritic cells activated" = "Dendritic.cells.activated",
+                                                             "Dendritic cells resting" = "Dendritic.cells.resting",
+                                                             "NK cells activated" = "NK.activated",
+                                                             "NK cells resting" = "NK.resting",
+                                                             "T cells CD4 memory activated" = "CD4.memory.activated",
+                                                             "T cells CD4 memory resting" = "CD4.memory.resting",
+                                                             "T cells CD8" = "CD8.cells",
+                                                             "T cells follicular helper" = "T.cells.helper",
+                                                             "T cells regulatory (Tregs)" = "CD4.regulatory",
+                                                             "Plasma cells" = "Plasma"))
+}
 ```
 
-Create pseudobulk from metacells
+Create pseudobulk: sum of all cells of each patient, TPM normalized
 ```{r}
-bulk_data = create_sc_pseudobulk(seurat_object, cells_labels = "Most.likely.LM22.cell.type", sample_labels = "Patient", 
-                                 file_name = "Pseudobulk_sc")
-#bulk_data = read.csv("~/Downloads/Zilionis_scRNA/Pseudobulk_sc.csv", row.names = 1, sep = "\t")
+if (!file.exists(deconv_file)) { # only needed to compute the deconvolution
+  if (!file.exists(pseudobulk_file)) {
+    bulk_data = create_sc_pseudobulk(seurat_object, cells_labels = "Most.likely.LM22.cell.type", sample_labels = "Patient",
+                                     file_name = "Pseudobulk_Zilionis")
+    file.rename("Results/Pseudobulk_Zilionis.csv", pseudobulk_file)
+  }
+  bulk_data = read.csv(pseudobulk_file, row.names = 1, check.names = FALSE)
+}
 ```
 
-Create signatures from metacells
+Create signatures from metacells (DWLS, CIBERSORTx, MOMF and BSeqsc, the default methods)
 ```{r}
-signatures = create_sc_signatures(metacells@assays$RNA@counts, metacells@meta.data, "Most.likely.LM22.cell.type", "Patient", credentials.mail = Sys.getenv("CBSX_EMAIL"), 
-                                  credentials.token = Sys.getenv("CBSX_TOKEN"), bulk_rna = bulk_data, methods_sig = "CIBERSORTx",
-                                  name_signature = "Zilionis")
+if (!file.exists(deconv_file)) {
+  signatures = create_sc_signatures(metacells@assays$RNA@counts, metacells@meta.data, "Most.likely.LM22.cell.type", "Patient",
+                                    credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                    credentials.token = Sys.getenv("CBSX_TOKEN"), bulk_rna = bulk_data,
+                                    name_signature = "Zilionis")
+}
 ```
 
-Deconvolution all without signature creation
+Deconvolution: first generation methods with all signatures (including the new Zilionis ones) + second generation methods with the metacells as reference
 ```{r}
-deconv = compute.deconvolution(bulk_data, normalized = F, credentials.mail = Sys.getenv("CBSX_EMAIL"), credentials.token = Sys.getenv("CBSX_TOKEN"),
-                               file_name = "Pseudobulk", create_signature = F,  sc_matrix = metacells@assays$RNA@counts, sc_metadata = metacells@meta.data, sc_deconv = T,
-                               cell_label = "Most.likely.LM22.cell.type", sample_label = "Patient", name_sc_signature = "Zilionis", workers = 6)
-#deconv = read.csv("output/Deconvolution_Pseudobulk.csv", row.names = 1)
+if (!file.exists(deconv_file)) {
+  deconv = compute.deconvolution(bulk_data, normalized = F, credentials.mail = Sys.getenv("CBSX_EMAIL"), credentials.token = Sys.getenv("CBSX_TOKEN"),
+                                 file_name = "Pseudobulk_Zilionis", create_signature = F, sc_matrix = metacells@assays$RNA@counts, sc_metadata = metacells@meta.data, sc_deconv = T,
+                                 cell_label = "Most.likely.LM22.cell.type", sample_label = "Patient", name_sc_signature = "Zilionis", workers = 6)
+  file.rename("Results/Deconvolution_Pseudobulk_Zilionis.csv", deconv_file)
+}
+deconv = read.csv(deconv_file, row.names = 1, check.names = FALSE)
 ```
 
 Benchmarking deconvolution
 
-Groundtruth
+Groundtruth: proportion of each cell type (Zilionis 'general' annotation) per patient, computed from all cells
 ```{r}
-tab <- table(single.cell.data@meta.data$sample, single.cell.data@meta.data$annotated_ct)
-cells_groundtruth <- as.data.frame.matrix(prop.table(tab, margin = 1))
-#cells_groundtruth = read.csv("output/Cells_groundtruth_Vanderbilt.csv", row.names = 1)
+if (!file.exists(groundtruth_file)) {
+  general <- dplyr::recode(as.character(seurat_object@meta.data$general),
+                           "B cells" = "B.cells", "Dendritic cells" = "Dendritic.cells", "Macrophages" = "Macrophages.cells",
+                           "Mast cells" = "Mast.cells", "NK cells" = "NK.cells", "Plasma cells" = "Plasma", "T cells" = "Tcells")
+  tab <- table(seurat_object@meta.data$Patient, general)
+  write.csv(as.data.frame.matrix(prop.table(tab, margin = 1)), groundtruth_file)
+}
+cells_groundtruth = read.csv(groundtruth_file, row.names = 1, check.names = FALSE)
 ```
 
-Benchmark 
+Benchmark
 ```{r}
-deconv = deconv[,-grep("Quantiseq_uncharacterized_cell", colnames(deconv))]
-corr_matrix = compute.benchmark(deconv, cells_groundtruth, cells_extra = c("Mural.cells", "Myeloid.cells", "T.cells.proliferative"),
-                                corr_type = "pearson", scatter = F, pval = 0.05, file_name = "Vanderbilt", plot = T, height = 12, width = 12)
+deconv = deconv[, !grepl("Quantiseq_uncharacterized_cell", colnames(deconv))]
+colnames(deconv) = sub("_T\\.cells\\.(non\\.)?regulatory$", "_CD4.\\1regulatory", colnames(deconv)) # older multideconv names
+corr_matrix = compute.benchmark(deconv, cells_groundtruth, cells_extra = "Tcells",
+                                corr_type = "spearman", scatter = F, pval = 0.05, file_name = "Signature_validation_Zilionis", plot = T, height = 12, width = 12)
 ```

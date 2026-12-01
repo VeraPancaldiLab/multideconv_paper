@@ -22,7 +22,7 @@ set.seed(123) #For reproducibility
 
 Load object
 ```{r}
-load("~/Downloads/Zilionis_scRNA/Zilionis_scRNAseq.RData")
+load("input/Zilionis_scRNA/Zilionis_scRNAseq.RData")
 DimPlot(seurat_object, reduction="umap", label = T, group.by = "Most.likely.LM22.cell.type")
 ```
 
@@ -65,17 +65,17 @@ metacells@meta.data <- metacells@meta.data %>%
                                                            "Dendritic cells activated" = "Dendritic.cells.activated",
                                                            "Dendritic cells resting" = "Dendritic.cells.resting",
                                                            "NK cells activated" = "NK.activated",
-                                                           "NK cells activated" = "NK.activated",
+                                                           "NK cells resting" = "NK.resting",
                                                            "T cells CD4 memory activated" = "CD4.memory.activated",
                                                            "T cells CD4 memory resting" = "CD4.memory.resting",
                                                            "T cells CD8" = "CD8.cells",
                                                            "T cells follicular helper" = "T.cells.helper",
-                                                           "T cells regulatory (Tregs)" = "T.cells.regulatory",
+                                                           "T cells regulatory (Tregs)" = "CD4.regulatory",
                                                            "Plasma cells" = "Plasma"))
 ```
 
 Save metacells
 ```{r}
-save(metacells, file = "output/Metacells_Zilionis.RData")
+save(metacells, file = "input/Zilionis_scRNA/Metacells_Zilionis.RData") # 1 GB, not tracked by git
 ```
 

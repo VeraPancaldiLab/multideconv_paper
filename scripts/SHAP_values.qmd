@@ -21,18 +21,20 @@ set.seed(123)
 
 Load input 
 ```{r}
-lnames <- load("~/Documents/CellTFusion_paper/input/Melanoma/Input/dataInput_Melanoma.RData")
+lnames <- load("input/Melanoma/dataInput_Melanoma.RData")
 ```
 
 Load deconvolution 
 ```{r}
-deconv <- read.csv("output/Deconvolution_Melanoma.csv", row.names = 1)
+deconv <- read.csv("output/Melanoma/Deconvolution_Melanoma.csv", row.names = 1, check.names = FALSE) # from ML_analysis.Rmd
+deconv <- deconv[rownames(traitData), ] # same sample order as traitData
+dir.create("output/Melanoma/ML_models", showWarnings = FALSE)
 target  <- factor(ifelse(traitData$Response == "NR", "NR", "R"), levels = c("R", "NR"))
 ```
 
 ML — Subgroups on the combined cohort 
 ```{r}
-model_file <- "output/ML_model_Subgroups_combined.rds"
+model_file <- "output/Melanoma/ML_models/ML_model_Subgroups_combined.rds"
 
 if (file.exists(model_file)) {
   message("Loading cached model.")
@@ -60,7 +62,7 @@ if (file.exists(model_file)) {
 
 Compute SHAP values
 ```{r}
-shap_file <- "output/SHAP_Subgroups_combined.rds"
+shap_file <- "output/Melanoma/ML_models/SHAP_Subgroups_combined.rds"
 
 df_shap <- res$Model$trainingData %>%
   dplyr::rename(target = .outcome)
@@ -182,8 +184,9 @@ dev.off()
 Pathway activity computation
 ```{r}
 library(CellTFusion)
-universe = read.csv("output/Pathways_collection_PROGENy.csv", row.names = 1)
-pathways = compute.pathway.activity(counts, paths = universe, file.name = "Melanoma")
+universe = read.csv("input/Pathways_collection_PROGENy.csv", row.names = 1)
+pathways = compute.pathway.activity(counts, paths = universe, file_name = "Melanoma") # counts are log2(TPM + 1)
+file.rename("Results/Pathway_matrix_PROGENy_Melanoma.csv", "output/Melanoma/Pathway_matrix_PROGENy_Melanoma.csv")
 ```
 
 Subgroups characterization

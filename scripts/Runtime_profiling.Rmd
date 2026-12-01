@@ -16,8 +16,10 @@ set.seed(123)
 
 ## Load bulk input
 ```{r load-data}
-counts <- read.delim("input/Gide_log2TPM.txt", row.names = 1)
-colnames(counts) <- stringr::str_replace(colnames(counts), "X", "")
+# Gide cohort (73 samples) of the melanoma data: log2(TPM + 1) values, converted back to linear TPM
+load("input/Melanoma/dataInput_Melanoma.RData") # counts, traitData
+gide_samples <- rownames(traitData)[traitData$Cohort == "Gide"]
+counts <- 2^counts[, gide_samples] - 1
 n_samples <- ncol(counts)
 n_genes   <- nrow(counts)
 ```
@@ -131,7 +133,7 @@ timing_rows[["CBSX"]] <- data.frame(
 cat(sprintf("  CBSX total: %.1f s\n", sum(cbsx_elapsed)))
 
 # ── Checkpoint: save first-generation results ─────────────────────────────
-save(timing_rows, per_sig_rows, file = "output/Runtime_checkpoint_1gen.RData")
+save(timing_rows, per_sig_rows, file = "output/Runtime/Runtime_checkpoint_1gen.RData")
 ```
 
 ---
@@ -142,7 +144,7 @@ Each method uses the metacell sc reference from the multideconv package.
 
 ```{r profile-second-gen}
 sc_methods   <- c("Autogenes", "BayesPrism", "Bisque", "CPM", "SCDC") #MuSic
-timing_cache <- "output/sc_timing_cache"
+timing_cache <- "output/Runtime/sc_timing_cache"
 dir.create(timing_cache, showWarnings = FALSE, recursive = TRUE)
 
 # Each method saves both its deconvolution result and its elapsed time to disk
@@ -183,8 +185,8 @@ for (method_label in sc_methods) {
 }
 
 # ── Checkpoint: save first + second generation results ────────────────────
-save(timing_rows, per_sig_rows, file = "output/Runtime_checkpoint_2gen.RData")
-cat("Checkpoint saved: output/Runtime_checkpoint_2gen.RData\n")
+save(timing_rows, per_sig_rows, file = "output/Runtime/Runtime_checkpoint_2gen.RData")
+cat("Checkpoint saved: output/Runtime/Runtime_checkpoint_2gen.RData\n")
 
 # Clean up per-method timing cache now that the combined checkpoint is saved
 invisible(lapply(sc_methods, function(m) {
@@ -199,15 +201,15 @@ cat("Timing cache files removed.\n")
 ## 3 — Integration step
 
 ```{r profile-integration}
-load("output/Runtime_checkpoint_1gen.RData")
+load("output/Runtime/Runtime_checkpoint_1gen.RData")
 timing_rows_1gen = timing_rows
 per_sig_rows_1gen = per_sig_rows
-load("output/Runtime_checkpoint_2gen.RData")
+load("output/Runtime/Runtime_checkpoint_2gen.RData")
 timing_rows  <- c(timing_rows_1gen,  timing_rows)
 per_sig_rows <- c(per_sig_rows_1gen, per_sig_rows)
 
-deconv_full <- read.csv("output/Deconvolution_Gide.csv", row.names = 1)
-rownames(deconv_full) <- stringr::str_replace(rownames(deconv_full), "X", "")
+# Deconvolution of the Gide samples (from ML_analysis.Rmd)
+deconv_full <- read.csv("output/Melanoma/Deconvolution_Melanoma.csv", row.names = 1, check.names = FALSE)[gide_samples, ]
 
 t_int <- time_block(
   subgroups_tmp <- compute.deconvolution.analysis(
@@ -243,7 +245,7 @@ total_2gen <- timing_df %>% filter(gen == "2nd generation") %>%
 
 timing_summary <- bind_rows(timing_df, total_1gen, total_2gen)
 print(timing_summary[, c("method", "gen", "n_sig", "elapsed_s")])
-write.csv(timing_summary, "output/Runtime_profiling.csv", row.names = FALSE)
+write.csv(timing_summary, "output/Runtime/Runtime_profiling.csv", row.names = FALSE)
 ```
 
 ---
