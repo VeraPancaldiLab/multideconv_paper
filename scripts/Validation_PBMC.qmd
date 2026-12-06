@@ -8,9 +8,11 @@ format: html
 ## Setup
 ```{r setup, message=FALSE, warning=FALSE}
 set.seed(123)
+res_dir = "Results/PBMC_validation" # figures of this analysis
+dir.create(res_dir, recursive = TRUE, showWarnings = FALSE)
+run_start = Sys.time() # figures written by package functions to Results/ are moved to res_dir at the end
 library(GEOquery)
 library(dplyr)
-library(reshape2)
 library(DeconRNASeq)
 library(ggplot2)
 library(ggpubr)
@@ -129,6 +131,35 @@ if (!file.exists(deconv_fino_cache)) {
 } else {
   load(deconv_fino_cache)
 }
+# The BPRNACan, BPRNACanProMet, BPRNACan3DProMet and CCLE-TIL10 signatures of multideconv are in a subfolder (MCPcounter/) of
+# the package signatures that compute.deconvolution() does not read. Their estimates are computed apart, with copies in
+# output/signatures used as custom signatures, and appended to the cached deconvolution (skipped once they are in it).
+if (!any(grepl("_BPRNACan_", colnames(deconv_finotello)))) {
+  extra_names <- c("BPRNACan", "BPRNACanProMet", "BPRNACan3DProMet", "CCLE-TIL10")
+  extra_sigs <- paste0("output/signatures/", extra_names, ".txt")
+  dir.create("Results/custom_signatures", showWarnings = FALSE)
+  file.copy(extra_sigs, "Results/custom_signatures")
+  deconv_extra <- compute.deconvolution(expr_finotello, methods = c("CBSX", "Epidish", "DeconRNASeq", "DWLS"), signatures_select = extra_names,
+                                       normalized = FALSE, credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                       credentials.token = Sys.getenv("CBSX_TOKEN"), return = F, workers = 2)
+  file.remove(file.path("Results/custom_signatures", basename(extra_sigs)))
+  deconv_finotello <- cbind(deconv_finotello, deconv_extra[rownames(deconv_finotello), , drop = FALSE])
+  save(deconv_finotello, file = deconv_fino_cache)
+  write.csv(deconv_finotello, "output/PBMC_validation/Deconvolution_Finotello.csv")
+}
+```
+
+Subtypes summed into the cell types measured by FACS, within each method-signature combination (LM22 and the
+Zilionis signature split B, NK, dendritic and non-regulatory CD4 T cells into subtypes). Combinations that already
+estimate the cell type are left as they are; the subtype features are kept.
+```{r aggregate-subtypes, message=FALSE, warning=FALSE}
+subtype_groups <- list(
+  B.cells            = c("B.naive.cells", "B.memory.cells"),
+  NK.cells           = c("NK.activated", "NK.resting"),
+  Dendritic.cells    = c("Dendritic.activated.cells", "Dendritic.resting.cells"),
+  CD4.non.regulatory = c("CD4.naive", "CD4.memory.resting", "CD4.memory.activated", "T.cells.helper")
+)
+deconv_finotello <- aggregate_cell_groups(deconv_finotello, cell_groups = subtype_groups)
 ```
 
 ---
@@ -144,7 +175,7 @@ subgroups_finotello <- compute.deconvolution.analysis(
 for (f in c("Deconvolution_after_subgrouping_Finotello.csv", "Cell_subgroups_Finotello.csv")) {
   file.rename(file.path("Results", f), file.path("output/PBMC_validation", f))
 }
-save(subgroups_finotello, file = "output/PBMC_validation/subgroups_finotello.RData") # used by Deconvolution_dictionary.Rmd
+save(subgroups_finotello, file = "output/PBMC_validation/subgroups_finotello.RData")
 
 deconv_sub_finotello <- subgroups_finotello[["Deconvolution matrix"]]
 ```
@@ -178,19 +209,19 @@ facs_gt_finotello = read.csv("output/PBMC_validation/facs_groundtruth_finotello.
 ## Step 7 — Benchmark heatmaps
 
 ```{r benchmark-finotello, message=FALSE, warning=FALSE}
-corr_sub_fino <- compute.benchmark(
-  deconvolution = deconv_sub_finotello,
-  groundtruth   = facs_gt_finotello,
-  corr_type     = "spearman", scatter = FALSE, pval = 0.05,
-  plot          = TRUE, file_name = "Finotello_Subgroups",
-  height = 5.5, width = 8)
+invisible(compute.benchmark(
+    deconvolution = deconv_sub_finotello,
+    groundtruth   = facs_gt_finotello,
+    corr_type     = "spearman", scatter = FALSE, pval = 0.05,
+    plot          = TRUE, file_name = "Finotello_Subgroups",
+    height = 5.5, width = 8)) # the heatmap is written to Results/; the returned matrix is not used
 
-corr_raw_fino <- compute.benchmark(
-  deconvolution = deconv_finotello,
-  groundtruth   = facs_gt_finotello,
-  corr_type     = "spearman", scatter = FALSE, pval = 1,
-  plot          = TRUE, file_name = "Finotello_RawMethods",
-  height = 10, width = 10)
+invisible(compute.benchmark(
+    deconvolution = deconv_finotello,
+    groundtruth   = facs_gt_finotello,
+    corr_type     = "spearman", scatter = FALSE, pval = 1,
+    plot          = TRUE, file_name = "Finotello_RawMethods",
+    height = 10, width = 10)) # the heatmap is written to Results/; the returned matrix is not used
 ```
 
 Scatter plots: one grid for the raw methods and one for the subgroups
@@ -246,39 +277,10 @@ scatter_grid <- function(deconvolution, groundtruth, title, ncol) {
 grid_raw <- scatter_grid(deconv_finotello, facs_gt_finotello, "Raw deconvolution methods vs FACS", ncol = 6)
 grid_sub <- scatter_grid(deconv_sub_finotello, facs_gt_finotello, "multideconv subgroups vs FACS", ncol = 5)
 
-ggsave("Results/Scatter_grid_Finotello_RawMethods.pdf", grid_raw$plot, width = grid_raw$width, height = grid_raw$height)
-ggsave("Results/Scatter_grid_Finotello_Subgroups.pdf", grid_sub$plot, width = grid_sub$width, height = grid_sub$height)
+ggsave(file.path(res_dir, "Scatter_grid_Finotello_RawMethods.pdf"), grid_raw$plot, width = grid_raw$width, height = grid_raw$height)
+ggsave(file.path(res_dir, "Scatter_grid_Finotello_Subgroups.pdf"), grid_sub$plot, width = grid_sub$width, height = grid_sub$height)
 grid_raw$plot
 grid_sub$plot
-```
-
-## Supplementary Table 6 — composition and accuracy of the subgroups
-
-```{r table-s6, message=FALSE, warning=FALSE}
-# One row per subgroup of the cell types measured by FACS: Spearman correlation of the subgroup with FACS,
-# and its members with their own correlation (members ordered from best to worst)
-composition <- subgroups_finotello[["Deconvolution subgroups composition"]]
-samples     <- rownames(facs_gt_finotello)
-
-table_s6 <- do.call(rbind, lapply(colnames(facs_gt_finotello), function(ct) {
-  do.call(rbind, lapply(names(composition[[ct]]), function(subgroup) {
-    members     <- composition[[ct]][[subgroup]]
-    test        <- suppressWarnings(cor.test(deconv_sub_finotello[samples, subgroup], facs_gt_finotello[, ct],
-                                             method = "spearman", exact = FALSE))
-    rho_members <- sapply(members, function(f) cor(deconv_finotello[samples, f], facs_gt_finotello[, ct], method = "spearman"))
-    rho_members <- sort(rho_members, decreasing = TRUE)
-    data.frame(Cell_type    = ct,
-               Subgroup     = subgroup,
-               Spearman_rho = round(unname(test$estimate), 2),
-               p_value      = signif(test$p.value, 2),
-               n_members    = length(members),
-               Members      = paste0(names(rho_members), " (rho = ", round(rho_members, 2), ")", collapse = "\n"))
-  }))
-}))
-table_s6 <- table_s6 %>% arrange(match(Cell_type, colnames(facs_gt_finotello)), desc(Spearman_rho))
-
-write.csv(table_s6, "output/PBMC_validation/Supplementary_Table_6_Finotello.csv", row.names = FALSE)
-knitr::kable(table_s6[, -6], caption = "Subgroups of the FACS cell types and their Spearman correlation with FACS")
 ```
 
 ## Averaging baseline vs subgroup estimate
@@ -330,7 +332,7 @@ p_avg <- ggplot(plot_df_avg, aes(x = FACS, y = Estimate, colour = Cell_type)) +
         strip.text = element_text(face = "bold", size = 8))
 
 p_avg
-ggsave("Results/AveragingBaseline_Finotello.pdf", p_avg, width = 10, height = 5)
+ggsave(file.path(res_dir, "AveragingBaseline_Finotello.pdf"), p_avg, width = 10, height = 5)
 ```
 
 ---
@@ -348,6 +350,13 @@ corr_qs_fino <- compute.benchmark(
   groundtruth   = facs_gt_finotello,
   corr_type     = "spearman", scatter = FALSE, pval = 0.05,
   plot          = FALSE, file_name = "Finotello_Quantiseq")
-# Its scatter plot is the Quantiseq_TIL10 panel of Results/Scatter_grid_Finotello_RawMethods.pdf
+# Its scatter plot is the Quantiseq_TIL10 panel of Results/PBMC_validation/Scatter_grid_Finotello_RawMethods.pdf
 corr_qs_fino
+```
+
+Figures written to Results/ by package functions during this run are moved to the folder of this analysis.
+```{r move-figures}
+written = list.files("Results", pattern = "\\.pdf$", full.names = TRUE)
+written = written[file.mtime(written) >= run_start]
+file.rename(written, file.path(res_dir, basename(written)))
 ```

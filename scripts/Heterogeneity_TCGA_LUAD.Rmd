@@ -1,0 +1,357 @@
+---
+title: "Heterogeneity of deconvolution results across method-signature combinations (TCGA-LUAD)"
+author: "Marcelo Hurtado"
+date: "2026-12-02"
+output: html_document
+---
+
+How much do the estimates of the same cell type vary across method-signature combinations?
+1. All signatures.
+2. Only the signatures derived from lung cancer (LUAD / NSCLC).
+3. Similarity of the same cell type (including cancer cells) between signatures from different cancer types,
+   with the deconvolution method fixed.
+
+All correlations are Spearman correlations across the TCGA-LUAD primary tumours.
+
+```{r setup, include=FALSE}
+here::i_am("scripts/Heterogeneity_TCGA_LUAD.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
+library(multideconv)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+set.seed(123)
+res_dir = "Results/Heterogeneity_TCGA_LUAD" # figures of this analysis
+dir.create(res_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create("output/TCGA_LUAD", showWarnings = FALSE)
+```
+
+## Input
+
+TCGA-LUAD STAR raw counts (`input/TCGA_LUAD/LUAD_RNA_matrix.rds`, downloaded with TCGAbiolinks in the multimethconv
+project). Ensembl IDs are converted to protein-coding gene symbols, then multideconv normalizes the counts to TPM and runs
+the deconvolution (cached in output/TCGA_LUAD/: delete the file to recompute it).
+```{r ensembl2symbol}
+# Same conversion as compute_ensembl2symbol() of the CellTFusion paper (used for the first version of this deconvolution):
+# protein-coding genes (biomaRt), Ensembl IDs -> HGNC symbols (org.Hs.eg.db), counts of the same symbol summed,
+# symbols confirmed as protein-coding
+ensembl2symbol <- function(counts) {
+  rownames(counts) <- sub("\\.[0-9]+$", "", rownames(counts)) # remove Ensembl version numbers
+  # Ensembl 114 (May 2025 archive), pinned. www.ensembl.org now redirects BioMart to an archive that biomaRt 2.58 does not
+  # follow (HTTP 404), useMart() fails on archive hosts, and the June 2026 archive timed out: the Mart object is built
+  # directly. The gene biotype tables are downloaded whole (two requests) and matched locally, which gives the same genes
+  # as querying the IDs in batches.
+  mart <- biomaRt:::Mart(biomart = "ENSEMBL_MART_ENSEMBL", vschema = "default",
+                         host = "https://may2025.archive.ensembl.org:443/biomart/martservice",
+                         httr_config = list(httr::timeout(600)))
+  mart <- biomaRt::useDataset("hsapiens_gene_ensembl", mart = mart)
+  annotations <- biomaRt::getBM(attributes = c("ensembl_gene_id", "gene_biotype"), mart = mart)
+  counts <- counts[rownames(counts) %in% annotations$ensembl_gene_id[annotations$gene_biotype == "protein_coding"], ]
+  entrz <- AnnotationDbi::select(org.Hs.eg.db::org.Hs.eg.db, keys = rownames(counts), columns = "SYMBOL", keytype = "ENSEMBL") %>%
+    dplyr::distinct(ENSEMBL, .keep_all = TRUE) %>%
+    dplyr::filter(ENSEMBL %in% rownames(counts)) %>%
+    dplyr::group_by(ENSEMBL) %>% dplyr::slice(1) %>% dplyr::ungroup()
+  counts <- counts %>%
+    data.frame() %>%
+    tibble::rownames_to_column("ENSEMBL") %>%
+    dplyr::inner_join(entrz[, c("ENSEMBL", "SYMBOL")], by = "ENSEMBL") %>%
+    dplyr::filter(!is.na(SYMBOL)) %>%
+    dplyr::select(-ENSEMBL) %>%
+    dplyr::group_by(SYMBOL) %>%
+    dplyr::summarise(dplyr::across(dplyr::where(is.numeric), sum), .groups = "drop") %>%
+    tibble::column_to_rownames("SYMBOL")
+  annotations_symbol <- biomaRt::getBM(attributes = c("hgnc_symbol", "gene_biotype"), mart = mart)
+  counts[rownames(counts) %in% annotations_symbol$hgnc_symbol[annotations_symbol$gene_biotype == "protein_coding"], ]
+}
+```
+
+```{r deconvolution}
+deconv_file = "output/TCGA_LUAD/Deconvolution_TCGA_LUAD.csv"
+counts_file = "output/TCGA_LUAD/Counts_symbols_TCGA_LUAD.rds" # gene-symbol counts, kept to skip the biomaRt conversion
+get_counts = function() {
+  if (!file.exists(counts_file)) saveRDS(ensembl2symbol(readRDS("input/TCGA_LUAD/LUAD_RNA_matrix.rds")), counts_file)
+  readRDS(counts_file)
+}
+if (!file.exists(deconv_file)) {
+  deconv = compute.deconvolution(get_counts(), normalized = TRUE,
+                                 credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                 credentials.token = Sys.getenv("CBSX_TOKEN"),
+                                 file_name = "TCGA_LUAD", doParallel = TRUE, workers = 2)
+  file.rename("Results/Deconvolution_TCGA_LUAD.csv", deconv_file)
+}
+deconv = read.csv(deconv_file, row.names = 1, check.names = FALSE)
+
+# The BPRNACan, BPRNACanProMet, BPRNACan3DProMet and CCLE-TIL10 signatures of multideconv are in a subfolder (MCPcounter/) of
+# the package signatures that compute.deconvolution() does not read. Their estimates are computed apart, with copies in
+# output/signatures used as custom signatures, and appended to the cached deconvolution (skipped once they are in it).
+if (!any(grepl("_BPRNACan_", colnames(deconv)))) {
+  extra_names = c("BPRNACan", "BPRNACanProMet", "BPRNACan3DProMet", "CCLE-TIL10")
+  extra_sigs = paste0("output/signatures/", extra_names, ".txt")
+  dir.create("Results/custom_signatures", showWarnings = FALSE)
+  file.copy(extra_sigs, "Results/custom_signatures")
+  deconv_extra = compute.deconvolution(get_counts(), methods = c("CBSX", "Epidish", "DeconRNASeq", "DWLS"), signatures_select = extra_names,
+                                       normalized = TRUE, credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                       credentials.token = Sys.getenv("CBSX_TOKEN"), return = FALSE, doParallel = TRUE, workers = 2)
+  file.remove(file.path("Results/custom_signatures", basename(extra_sigs)))
+  deconv = cbind(deconv, deconv_extra[rownames(deconv), , drop = FALSE])
+  write.csv(deconv, deconv_file)
+}
+```
+
+```{r load}
+deconv = read.csv(deconv_file, row.names = 1, check.names = FALSE)
+
+# Primary tumours only (TCGA sample type 01); normal tissue (11) and recurrent tumours (02) are removed
+deconv = deconv[substr(rownames(deconv), 14, 15) == "01", ]
+deconv = deconv[, !grepl("uncharacterized", colnames(deconv))]
+dim(deconv)
+```
+
+## Broad cell types
+
+Subtypes (e.g. naive/memory B cells of LM22) are summed into broad cell types with multideconv, within each
+method-signature combination. Combinations that already estimate the broad cell type are left as they are.
+```{r aggregate}
+cell_groups = list(
+  B.cells           = c("B.naive.cells", "B.memory.cells"),
+  NK.cells          = c("NK.activated", "NK.resting"),
+  Macrophages.cells = c("Macrophages.M0", "Macrophages.M1", "Macrophages.M2"),
+  Dendritic.cells   = c("Dendritic.activated.cells", "Dendritic.resting.cells"),
+  Mast.cells        = c("Mast.activated.cells", "Mast.resting.cells"),
+  CD4.cells         = c("CD4.naive", "CD4.memory.resting", "CD4.memory.activated", "T.cells.helper",
+                        "CD4.regulatory", "CD4.non.regulatory")
+)
+deconv = aggregate_cell_groups(deconv, cell_groups = cell_groups, verbose = FALSE)
+# Cancer-associated fibroblasts (HNSCC and Melanoma signatures) are the fibroblasts of those signatures
+deconv = aggregate_cell_groups(deconv, cell_groups = list(Fibroblasts = "CAF"), min_types = 1, verbose = FALSE)
+
+broad_cell_types = c("B.cells", "CD4.cells", "CD4.regulatory", "CD8.cells", "NK.cells", "Plasma", "Macrophages.cells",
+                     "Monocytes", "Dendritic.cells", "Neutrophils", "Mast.cells", "Endothelial", "Fibroblasts", "Cancer")
+```
+
+Same unsupervised filters as multideconv (features with >= 90% zeros, then coefficient of variation < 0.1): a
+constant or almost-empty estimate cannot be correlated.
+```{r filter}
+deconv = deconv[, colSums(deconv == 0) < round(0.9 * nrow(deconv)), drop = FALSE]
+deconv = multideconv:::remove_low_variance(deconv, cv_thr = 0.1)[[1]]
+
+# Feature annotation: Method_Signature_CellType, one broad cell type per feature
+features = do.call(rbind, lapply(broad_cell_types, function(ct) {
+  cols = colnames(deconv)[endsWith(colnames(deconv), paste0("_", ct))]
+  if (length(cols) == 0) return(NULL)
+  data.frame(feature = cols, Cell_type = ct,
+             Method = sub("_.*$", "", cols),
+             Signature = sub("^[^_]+_(.*)_[^_]+$", "\\1", sub(paste0("_", ct, "$"), "_X", cols)))
+}))
+
+# Signatures derived from lung cancer (tumour: Vanderbilt LUAD, Zilionis NSCLC; blood of NSCLC patients: NSCLC.PBMCs)
+lung_signatures = c("CBSX.Vanderbilt.scRNAseq", "CBSX.Zilionis.scRNAseq", "CBSX.NSCLC.PBMCs.scRNAseq")
+features$Lung = features$Signature %in% lung_signatures
+features$Combination = paste(features$Method, features$Signature, sep = "_")
+table(features$Cell_type, features$Lung)
+write.csv(features, "output/TCGA_LUAD/Features_broad_cell_types.csv", row.names = FALSE)
+```
+
+## 1-2. Agreement between method-signature combinations
+
+Pairwise Spearman correlation between all the estimates of the same cell type, with all signatures and with only the
+lung cancer signatures.
+```{r pairwise}
+pairwise_spearman = function(feats) {
+  if (length(feats) < 2) return(NULL)
+  r = cor(deconv[, feats], method = "spearman")
+  idx = which(upper.tri(r), arr.ind = TRUE)
+  data.frame(feature1 = rownames(r)[idx[, 1]], feature2 = colnames(r)[idx[, 2]], rho = r[idx])
+}
+
+pairs_all = do.call(rbind, lapply(split(features$feature, features$Cell_type), pairwise_spearman))
+pairs_all$Cell_type = features$Cell_type[match(pairs_all$feature1, features$feature)]
+pairs_all$Lung_pair = features$Lung[match(pairs_all$feature1, features$feature)] &
+                      features$Lung[match(pairs_all$feature2, features$feature)]
+write.csv(pairs_all, "output/TCGA_LUAD/Pairwise_spearman_all_combinations.csv", row.names = FALSE)
+
+summarise_pairs = function(p) {
+  p %>% group_by(Cell_type) %>%
+    summarise(n_pairs = n(), median_rho = median(rho), q25 = quantile(rho, 0.25), q75 = quantile(rho, 0.75),
+              pct_rho_below_0.3 = round(100 * mean(rho < 0.3), 1), pct_negative = round(100 * mean(rho < 0), 1),
+              .groups = "drop")
+}
+summary_pairs = bind_rows(
+  summarise_pairs(pairs_all) %>% mutate(Signatures = "All signatures"),
+  summarise_pairs(filter(pairs_all, Lung_pair)) %>% mutate(Signatures = "Lung cancer signatures")
+) %>%
+  left_join(features %>% count(Cell_type, name = "n_estimates_all"), by = "Cell_type") %>%
+  left_join(features %>% filter(Lung) %>% count(Cell_type, name = "n_estimates_lung"), by = "Cell_type")
+write.csv(summary_pairs, "output/TCGA_LUAD/Summary_pairwise_spearman.csv", row.names = FALSE)
+summary_pairs
+```
+
+One figure with all signatures and one with only the lung cancer signatures (cell types ordered by median correlation)
+```{r plot-pairwise, fig.width=10, fig.height=5}
+plot_pairwise = function(pairs, n_estimates, colour, title) {
+  ct_order = pairs %>% group_by(Cell_type) %>% summarise(m = median(rho)) %>% arrange(desc(m)) %>% pull(Cell_type)
+  pairs$Cell_type = factor(pairs$Cell_type, levels = ct_order)
+  n_estimates = n_estimates %>% filter(Cell_type %in% ct_order) %>% mutate(Cell_type = factor(Cell_type, levels = ct_order))
+
+  ggplot(pairs, aes(x = Cell_type, y = rho)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+    geom_violin(scale = "width", width = 0.8, fill = colour, colour = NA, alpha = 0.6) +
+    geom_boxplot(width = 0.15, outlier.size = 0.3, fill = "white") +
+    geom_text(data = n_estimates, aes(y = -1.08, label = n), size = 3) +
+    scale_y_continuous(limits = c(-1.12, 1), breaks = seq(-1, 1, 0.5)) +
+    labs(x = NULL, y = "Spearman correlation between pairs of estimates", title = title,
+         subtitle = "Numbers: estimates (method-signature combinations) per cell type") +
+    theme_classic(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+
+p_pairs_all = plot_pairwise(pairs_all, features %>% count(Cell_type), "#0C6291",
+                            "Agreement between method-signature combinations, all signatures (TCGA-LUAD)")
+p_pairs_lung = plot_pairwise(filter(pairs_all, Lung_pair), features %>% filter(Lung) %>% count(Cell_type), "#A63446",
+                             "Agreement between method-signature combinations, lung cancer signatures (TCGA-LUAD)")
+p_pairs_all
+p_pairs_lung
+ggsave(file.path(res_dir, "Heterogeneity_pairwise_spearman_all_signatures_TCGA_LUAD.pdf"), p_pairs_all, width = 10, height = 5)
+ggsave(file.path(res_dir, "Heterogeneity_pairwise_spearman_lung_signatures_TCGA_LUAD.pdf"), p_pairs_lung, width = 10, height = 5)
+```
+
+Correlation between all the estimates of each cell type of the violin plots (ordered by hierarchical clustering)
+```{r heatmaps, fig.width=17.7, fig.height=9.2}
+plot_cell_types = sort(unique(features$Cell_type))
+cor_list = setNames(lapply(plot_cell_types, function(ct) cor(deconv[, features$feature[features$Cell_type == ct]], method = "spearman")),
+                    plot_cell_types)
+# One clustered correlation matrix per cell type, all panels square and of the same size. Estimates are named
+# "Method / signature" on the rows; columns are in the same order (not labelled, to leave room for the names).
+signature_names = c("CBSX.Vanderbilt.scRNAseq" = "Vanderbilt", "CBSX.Zilionis.scRNAseq" = "Zilionis",
+                    "CBSX.NSCLC.PBMCs.scRNAseq" = "NSCLC PBMCs", "CBSX.HNSCC.scRNAseq" = "HNSCC", "CBSX.Melanoma.scRNAseq" = "Melanoma",
+                    "BPRNACan" = "BPRNACan", "BPRNACanProMet" = "BPRNACanProMet", "BPRNACan3DProMet" = "BPRNACan3DProMet",
+                    "CCLE.TIL10" = "CCLE-TIL10", "LM22" = "LM22", "TIL10" = "TIL10")
+heat_panel = function(ct) {
+  r = cor_list[[ct]]
+  ord = rownames(r)[hclust(as.dist(1 - r))$order]
+  d = data.frame(x = factor(rep(ord, each = length(ord)), levels = ord), y = factor(rep(ord, times = length(ord)), levels = rev(ord)),
+                 rho = as.vector(r[ord, ord]))
+  f = features[match(ord, features$feature), ]
+  labels = setNames(paste(f$Method, signature_names[f$Signature], sep = " / "), ord)
+  ggplot(d, aes(x, y, fill = rho)) + geom_tile() +
+    scale_fill_gradient2(low = "#0C6291", mid = "#FBFEF9", high = "#A63446", limits = c(-1, 1), name = "Spearman") +
+    scale_x_discrete(expand = c(0, 0), labels = NULL) + scale_y_discrete(expand = c(0, 0), labels = labels) +
+    labs(x = NULL, y = NULL, title = sprintf("%s (%d)", gsub(".", " ", ct, fixed = TRUE), length(ord))) +
+    theme_minimal(base_size = 7) +
+    theme(aspect.ratio = 1, panel.grid = element_blank(), axis.ticks = element_blank(),
+          axis.text.y = element_text(size = 5, colour = "black", margin = margin(r = 1)),
+          panel.border = element_rect(colour = "grey60", fill = NA, linewidth = 0.3),
+          plot.title = element_text(face = "bold", size = 9, hjust = 0.5, margin = margin(b = 3)),
+          plot.margin = margin(4, 8, 4, 2))
+}
+panels = lapply(plot_cell_types, heat_panel)
+n_col = 5 # panels per row; an incomplete last row is centred
+heat_rows = split(panels, ceiling(seq_along(panels) / n_col))
+p_heat = patchwork::wrap_plots(lapply(heat_rows, function(b) {
+  side = (n_col - length(b)) / 2
+  if (side == 0) return(patchwork::wrap_plots(b, nrow = 1))
+  patchwork::wrap_plots(c(list(patchwork::plot_spacer()), b, list(patchwork::plot_spacer())), nrow = 1,
+                        widths = c(side, rep(1, length(b)), side))
+}), ncol = 1, guides = "collect") &
+  theme(legend.position = "bottom", legend.key.width = unit(1.2, "cm"), legend.key.height = unit(0.3, "cm"),
+        legend.title = element_text(size = 8, vjust = 0.8), legend.text = element_text(size = 7))
+p_heat
+ggsave(file.path(res_dir, "Heterogeneity_heatmaps_TCGA_LUAD.pdf"), p_heat, width = 17.7, height = 9.2)
+```
+
+Estimated proportions: the same cell type in the same tumours can get very different levels depending on the
+combination (combinations sorted by median within each cell type)
+```{r levels, fig.width=18, fig.height=15}
+# One panel per cell type: distribution of the estimated proportion across samples for each estimate ("Method /
+# signature"), ordered by median. Each panel has its own x scale. 5 panels per row, the incomplete last row centred.
+level_signature_names = c("CBSX.Vanderbilt.scRNAseq" = "Vanderbilt", "CBSX.Zilionis.scRNAseq" = "Zilionis",
+                          "CBSX.NSCLC.PBMCs.scRNAseq" = "NSCLC PBMCs", "CBSX.HNSCC.scRNAseq" = "HNSCC", "CBSX.Melanoma.scRNAseq" = "Melanoma",
+                          "BPRNACan" = "BPRNACan", "BPRNACanProMet" = "BPRNACanProMet", "BPRNACan3DProMet" = "BPRNACan3DProMet",
+                    "CCLE.TIL10" = "CCLE-TIL10", "LM22" = "LM22", "TIL10" = "TIL10")
+level_df = deconv[, features$feature] %>%
+  tibble::rownames_to_column("Sample") %>%
+  pivot_longer(-Sample, names_to = "feature", values_to = "Proportion") %>%
+  left_join(features, by = "feature") %>%
+  mutate(label = paste(Method, level_signature_names[Signature], sep = " / "))
+level_panel = function(ct) {
+  d = level_df %>% filter(Cell_type == ct)
+  d$label = reorder(d$label, d$Proportion, median)
+  ggplot(d, aes(x = Proportion, y = label)) +
+    geom_boxplot(fill = "grey85", linewidth = 0.3, outlier.size = 0.25, outlier.alpha = 0.4, outlier.stroke = 0) +
+    labs(x = NULL, y = NULL, title = sprintf("%s (%d)", gsub(".", " ", ct, fixed = TRUE), n_distinct(d$label))) +
+    theme_classic(base_size = 9) +
+    theme(axis.text.y = element_text(size = 7, colour = "black"), axis.text.x = element_text(size = 7.5, colour = "black"),
+          axis.line = element_line(linewidth = 0.3), axis.ticks = element_line(linewidth = 0.3),
+          panel.grid.major.x = element_line(colour = "grey92", linewidth = 0.3),
+          plot.title = element_text(face = "bold", size = 10, hjust = 0.5), plot.margin = margin(4, 10, 4, 2))
+}
+level_panels = lapply(plot_cell_types, level_panel)
+n_col = 5
+level_rows = split(level_panels, ceiling(seq_along(level_panels) / n_col))
+p_levels = patchwork::wrap_plots(lapply(level_rows, function(b) {
+  side = (n_col - length(b)) / 2
+  if (side == 0) return(patchwork::wrap_plots(b, nrow = 1))
+  patchwork::wrap_plots(c(list(patchwork::plot_spacer()), b, list(patchwork::plot_spacer())), nrow = 1,
+                        widths = c(side, rep(1, length(b)), side))
+}), ncol = 1) +
+  patchwork::plot_annotation(caption = "Estimated proportion", theme = theme(plot.caption = element_text(size = 11, hjust = 0.5)))
+p_levels
+ggsave(file.path(res_dir, "Heterogeneity_proportions_TCGA_LUAD.pdf"), p_levels, width = 18, height = 15)
+```
+
+## 3. Similarity of signatures from different cancer types
+
+For each cell type and method, Spearman correlation between the estimates obtained with two different signatures
+(the method is fixed, so differences come from the signatures), then the median across the methods. Quantiseq is not
+included as it only uses TIL10.
+```{r cross-signature, fig.width=19, fig.height=15}
+signature_order = c("CBSX.Vanderbilt.scRNAseq", "CBSX.Zilionis.scRNAseq", "CBSX.NSCLC.PBMCs.scRNAseq",
+                    "CBSX.HNSCC.scRNAseq", "CBSX.Melanoma.scRNAseq", "BPRNACan", "BPRNACanProMet", "BPRNACan3DProMet",
+                    "CCLE.TIL10", "LM22", "TIL10")
+signature_labels = c("Vanderbilt", "Zilionis", "NSCLC PBMCs", "HNSCC", "Melanoma",
+                     "BPRNACan", "BPRNACanProMet", "BPRNACan3DProMet", "CCLE-TIL10", "LM22", "TIL10")
+cross_cell_types = plot_cell_types # all the cell types of the violin plots
+
+cross = do.call(rbind, lapply(cross_cell_types, function(ct) {
+  f = features %>% filter(Cell_type == ct, Method != "Quantiseq")
+  do.call(rbind, lapply(split(f, f$Method), function(fm) {
+    if (nrow(fm) < 2) return(NULL)
+    r = cor(deconv[, fm$feature], method = "spearman")
+    dimnames(r) = list(fm$Signature, fm$Signature)
+    as.data.frame(as.table(r)) %>% setNames(c("Signature1", "Signature2", "rho")) %>%
+      mutate(Method = fm$Method[1], Cell_type = ct)
+  }))
+}))
+cross_summary = cross %>%
+  group_by(Cell_type, Signature1, Signature2) %>%
+  summarise(median_rho = median(rho), n_methods = n(), .groups = "drop")
+write.csv(cross_summary, "output/TCGA_LUAD/Cross_signature_spearman.csv", row.names = FALSE)
+
+# Full matrices (symmetric, 1 on the diagonal). One panel per cell type, all with the same axes (signatures in the same
+# positions; blank = signature not available for that cell type), so the names are written once per row and column.
+cross_plot = cross_summary %>%
+  mutate(Signature1 = factor(Signature1, levels = signature_order, labels = signature_labels),
+         Signature2 = factor(Signature2, levels = rev(signature_order), labels = rev(signature_labels)),
+         Cell_type = factor(gsub(".", " ", Cell_type, fixed = TRUE), levels = gsub(".", " ", cross_cell_types, fixed = TRUE)))
+p_cross = ggplot(cross_plot, aes(Signature1, Signature2, fill = median_rho)) +
+  geom_tile(colour = "white", linewidth = 0.4) +
+  geom_text(aes(label = ifelse(Signature1 == Signature2, "1", sub("^(-?)0\\.", "\\1.", sprintf("%.2f", round(median_rho, 2) + 0)))),
+            size = 2.9) + # leading zero dropped (-.16) to fit; diagonal written as 1
+  facet_wrap(~ Cell_type, ncol = 5) +
+  scale_fill_gradient2(low = "#0C6291", mid = "#FBFEF9", high = "#A63446", limits = c(-1, 1),
+                       name = "Spearman (median across methods)") +
+  scale_x_discrete(expand = c(0, 0)) + scale_y_discrete(expand = c(0, 0)) +
+  labs(x = NULL, y = NULL, title = "Same cell type estimated with signatures from different sources (TCGA-LUAD)",
+       subtitle = "Method fixed (CBSX, DWLS, EpiDISH, DeconRNASeq); median Spearman correlation across methods") +
+  theme_classic(base_size = 10) +
+  theme(panel.border = element_rect(colour = "grey75", fill = NA, linewidth = 0.4),
+        axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, colour = "black", size = 12.5),
+        axis.text.y = element_text(colour = "black", size = 12.5), axis.line = element_blank(), axis.ticks = element_blank(),
+        strip.background = element_blank(), strip.text = element_text(face = "bold", size = 15),
+        panel.spacing = unit(0.6, "cm"),
+        plot.title = element_text(face = "bold", size = 18), plot.subtitle = element_text(size = 15),
+        legend.position = "bottom", legend.title = element_text(size = 14, vjust = 0.8), legend.text = element_text(size = 12),
+        legend.key.width = unit(2.5, "cm"), legend.key.height = unit(0.5, "cm"))
+p_cross
+ggsave(file.path(res_dir, "Cross_signature_similarity_TCGA_LUAD.pdf"), p_cross, width = 19, height = 15)
+```

@@ -25,8 +25,10 @@ library(multideconv)
 library(dplyr)
 library(ggplot2)
 library(patchwork)
-library(scales)
 set.seed(123)
+res_dir = "Results/Parameter_sensitivity" # figures of this analysis
+dir.create(res_dir, recursive = TRUE, showWarnings = FALSE)
+run_start = Sys.time() # figures written by package functions to Results/ are moved to res_dir at the end
 ```
 
 ---
@@ -34,7 +36,7 @@ set.seed(123)
 ## Load input
 
 ```{r load-data}
-lnames      <- load("input/Melanoma/dataInput_Melanoma.RData")
+load("input/Melanoma/dataInput_Melanoma.RData")
 deconv_full <- read.csv("output/Melanoma/Deconvolution_Melanoma.csv", row.names = 1, check.names = FALSE) # from ML_analysis.Rmd (linear TPM input)
 
 shared      <- intersect(rownames(deconv_full), rownames(traitData))
@@ -93,10 +95,12 @@ df_e1 <- stability_df(mats_e1, corr_values, default_value = 0.70, "corr")
 
 ## Experiment 2 — Zero-filter threshold (`zero_thr`)
 
-Tested: 0.70 – 1.00 in steps of 0.05 (7 values). Reference: default (0.90).
+Tested: 0.70 – 0.95 in steps of 0.05 (6 values). Reference: default (0.90). 1.00 (removing only features that are zero
+in every sample) is not tested: in some CV folds of the ML experiment, features that are non-zero in a few samples make
+the partial correlation used for the subgroups singular.
 
 ```{r exp2-zero-filter, message=FALSE, warning=FALSE}
-zero_thrs <- seq(0.70, 1.00, by = 0.05)
+zero_thrs <- seq(0.70, 0.95, by = 0.05)
 
 mats_e2 <- lapply(zero_thrs, function(z_val)
   compute.deconvolution.analysis(
@@ -123,6 +127,13 @@ mats_e3 <- lapply(cv_thrs, function(cv)
 )
 
 df_e3 <- stability_df(mats_e3, cv_thrs, default_value = 0.10, "cv_thr")
+
+# Stability and number of features per parameter value (Supplementary Table 9)
+stability_table <- bind_rows(
+  data.frame(Parameter = "corr",     Value = corr_values, Default = df_e1$reference, Stability = df_e1$stability, Features = sapply(mats_e1, ncol)),
+  data.frame(Parameter = "zero_thr", Value = zero_thrs,   Default = df_e2$reference, Stability = df_e2$stability, Features = sapply(mats_e2, ncol)),
+  data.frame(Parameter = "cv_thr",   Value = cv_thrs,     Default = df_e3$reference, Stability = df_e3$stability, Features = sapply(mats_e3, ncol)))
+write.csv(stability_table, "output/Sensitivity_analysis/Structural_stability.csv", row.names = FALSE)
 ```
 
 ---
@@ -180,7 +191,7 @@ p_summary <- ggplot(df_summary, aes(x = parameter, y = mean_drop, fill = paramet
   ) +
   labs(
     title    = "Structural stability across parameter ranges",
-    subtitle = "Mean ± SD of instability (1 - Spearman coef) vs the default, across the 6 non-default values.\nItalic labels show tested range.",
+    subtitle = "Mean ± SD of instability (1 - Spearman coef) vs the default, across the non-default values.\nItalic labels show tested range.",
     x = NULL, y = "Mean instability (1 - Spearman coef)"
   ) +
   base_theme +
@@ -189,7 +200,7 @@ p_summary <- ggplot(df_summary, aes(x = parameter, y = mean_drop, fill = paramet
     plot.subtitle = element_text(size = 8.5, colour = "grey40")
   )
 
-pdf("Results/Parameter_sensitivity.pdf", width = 7, height = 5)
+pdf(file.path(res_dir, "Parameter_sensitivity.pdf"), width = 7, height = 5)
 print(p_summary)
 dev.off()
 
@@ -209,10 +220,14 @@ library(doParallel)
 # deconv_full and traitData already loaded and aligned above
 deconv  <- deconv_full
 target  <- factor(ifelse(traitData$Response == "NR", "NR", "R"), levels = c("R", "NR"))
-```
 
-```{r ml-corr, message=FALSE, warning=FALSE}
-ml_e1 <- lapply(corr_values, function(c_val) {
+# One ML run per parameter value, cached in output/Sensitivity_analysis/ML_runs/ (delete a file to recompute that value),
+# so a failed run does not lose the values already computed
+dir.create("output/Sensitivity_analysis/ML_runs", recursive = TRUE, showWarnings = FALSE)
+run_ml_sensitivity <- function(param, value, fold_args) {
+  name <- sprintf("Sensitivity_%s_%.2f", sub("_thr$", "", param), value)
+  f <- file.path("output/Sensitivity_analysis/ML_runs", paste0(name, ".rds"))
+  if (file.exists(f)) return(readRDS(f))
   res <- compute_features.training.ML(
     features_train               = deconv,
     target_var                   = target,
@@ -223,63 +238,30 @@ ml_e1 <- lapply(corr_values, function(c_val) {
     n_rep                        = 5,
     LODO                         = TRUE,
     batch_var                    = traitData$Cohort,
-    file_name                    = sprintf("Sensitivity_corr_%.2f", c_val),
+    file_name                    = name,
     ncores                       = 4,
     return                       = FALSE,
     fold_construction_fun        = prepare_multideconv_folds,
-    fold_construction_args_fixed = list(corr = c_val, batch = traitData$Cohort, cells_extra = NULL)
+    fold_construction_args_fixed = c(fold_args, list(batch = traitData$Cohort, cells_extra = NULL))
   )
-  data.frame(corr = c_val, AUROC = res$Model$resample$AUROC)
-})
-df_ml_e1 <- bind_rows(ml_e1)
+  out <- setNames(data.frame(value, res$Model$resample$AUROC), c(param, "AUROC"))
+  saveRDS(out, f)
+  out
+}
+```
+
+```{r ml-corr, message=FALSE, warning=FALSE}
+df_ml_e1 <- bind_rows(lapply(corr_values, function(v) run_ml_sensitivity("corr", v, list(corr = v))))
 save(df_ml_e1, file = "output/Sensitivity_analysis/Sensitivity_ML_corr.RData")
 ```
 
 ```{r ml-zero, message=FALSE, warning=FALSE}
-ml_e2 <- lapply(zero_thrs, function(z_val) {
-  res <- compute_features.training.ML(
-    features_train               = deconv,
-    target_var                   = target,
-    task_type                    = "classification",
-    trait.positive               = "R",
-    metric                       = "AUROC",
-    k_folds                      = 5,
-    n_rep                        = 5,
-    LODO                         = TRUE,
-    batch_var                    = traitData$Cohort,
-    file_name                    = sprintf("Sensitivity_zero_%.2f", z_val),
-    ncores                       = 4,
-    return                       = FALSE,
-    fold_construction_fun        = prepare_multideconv_folds,
-    fold_construction_args_fixed = list(zero_thr = z_val, batch = traitData$Cohort, cells_extra = NULL)
-  )
-  data.frame(zero_thr = z_val, AUROC = res$Model$resample$AUROC)
-})
-df_ml_e2 <- bind_rows(ml_e2)
+df_ml_e2 <- bind_rows(lapply(zero_thrs, function(v) run_ml_sensitivity("zero_thr", v, list(zero_thr = v))))
 save(df_ml_e2, file = "output/Sensitivity_analysis/Sensitivity_ML_zero.RData")
 ```
 
 ```{r ml-cv, message=FALSE, warning=FALSE}
-ml_e3 <- lapply(cv_thrs, function(cv) {
-  res <- compute_features.training.ML(
-    features_train               = deconv,
-    target_var                   = target,
-    task_type                    = "classification",
-    trait.positive               = "R",
-    metric                       = "AUROC",
-    k_folds                      = 5,
-    n_rep                        = 5,
-    LODO                         = TRUE,
-    batch_var                    = traitData$Cohort,
-    file_name                    = sprintf("Sensitivity_cv_%.2f", cv),
-    ncores                       = 4,
-    return                       = FALSE,
-    fold_construction_fun        = prepare_multideconv_folds,
-    fold_construction_args_fixed = list(cv_thr = cv, batch = traitData$Cohort, cells_extra = NULL)
-  )
-  data.frame(cv_thr = cv, AUROC = res$Model$resample$AUROC)
-})
-df_ml_e3 <- bind_rows(ml_e3)
+df_ml_e3 <- bind_rows(lapply(cv_thrs, function(v) run_ml_sensitivity("cv_thr", v, list(cv_thr = v))))
 save(df_ml_e3, file = "output/Sensitivity_analysis/Sensitivity_ML_cv.RData")
 ```
 
@@ -297,7 +279,7 @@ make_ml_plot <- function(df, x_var, x_lab, clr, title_prefix, x_breaks = NULL) {
     stat_summary(fun = mean, geom = "line", colour = clr, linewidth = 0.9) +
     stat_summary(fun = mean, geom = "point", colour = clr, size = 2.5) + sc +
     scale_y_continuous(limits = c(NA, 1.0)) +
-    labs(title = paste0(title_prefix, "  ", x_lab), x = x_lab, y = "AUROC") +
+    labs(title = x_lab, x = x_lab, y = "AUROC") + # no sub-panel letters: the figure is panel B of the combined figure
     base_theme
 }
 
@@ -307,17 +289,24 @@ pm3 <- make_ml_plot(df_ml_e3, "cv_thr",   "CV filter threshold",   clr_purple, "
 
 fig_ml <- (pm1 / pm2 / pm3) +
   plot_annotation(
-    title    = "Parameter sensitivity - immunotherapy response prediction (6 melanoma cohorts, LODO)",
-    subtitle = "AUROC from LODO × 5 repetitions per parameter value. Line = mean.",
+    title    = "Parameter sensitivity - immunotherapy response prediction (6 melanoma cohorts)",
+    subtitle = "AUROC from 5-fold CV stratified by cohort and response, 5 repetitions, per parameter value. Line = mean.",
     theme = theme(
       plot.title    = element_text(face = "bold", size = 12),
       plot.subtitle = element_text(size = 9, colour = "grey40")
     )
   )
 
-pdf("Results/Parameter_sensitivity_AUROC.pdf", width = 8, height = 10)
+pdf(file.path(res_dir, "Parameter_sensitivity_AUROC.pdf"), width = 8, height = 10)
 print(fig_ml)
 dev.off()
 
 fig_ml
+```
+
+Figures written to Results/ by package functions during this run are moved to the folder of this analysis.
+```{r move-figures}
+written = list.files("Results", pattern = "\\.pdf$", full.names = TRUE)
+written = written[file.mtime(written) >= run_start]
+file.rename(written, file.path(res_dir, basename(written)))
 ```

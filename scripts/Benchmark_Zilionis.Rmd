@@ -8,6 +8,9 @@ output: html_document
 ```{r setup, include=FALSE}
 here::i_am("scripts/Benchmark_Zilionis.Rmd")
 knitr::opts_knit$set(root.dir = here::here())
+res_dir = "Results/Benchmark_pseudobulk_Zilionis" # figures of this analysis
+dir.create(res_dir, recursive = TRUE, showWarnings = FALSE)
+run_start = Sys.time() # figures written by package functions to Results/ are moved to res_dir at the end
 ```
 
 Load libraries
@@ -38,10 +41,10 @@ cells_groundtruth = read.csv("output/Zilionis/Cells_groundtruth_Zilionis.csv", r
 
 Benchmark subgroups performance
 ```{r}
-corr_matrix_subgroups = compute.benchmark(deconv_sub, cells_groundtruth, cells_extra = "Tcells",
-                                          corr_type = "spearman", scatter = F, pval = 0.05,
-                                          plot = T, file_name = "Subgroups_validation_Zilionis",
-                                          height = 8, width = 10)
+invisible(compute.benchmark(deconv_sub, cells_groundtruth, cells_extra = "Tcells",
+                            corr_type = "spearman", scatter = F, pval = 0.05,
+                            plot = T, file_name = "Subgroups_validation_Zilionis",
+                            height = 8, width = 10)) # the heatmap is written to Results/; the returned matrix is not used
 ```
 
 Benchmark multideconv vs public methods
@@ -95,4 +98,15 @@ bench_zilionis = benchmarking_deconvolution(multideconv = deconv_sub,
                                             file_name = "Zilionis_benchmark", height = 4, width = 9)
 bench_zilionis$correlation
 bench_zilionis$best_features
+```
+
+Figures written to Results/ by package functions during this run are moved to the folder of this analysis.
+```{r move-figures}
+written = list.files("Results", pattern = "\\.pdf$", full.names = TRUE)
+written = written[file.mtime(written) >= run_start]
+# multideconv vs Consensus TME and Decosus goes to the shared Benchmark folder
+vs_others = grepl("_benchmark\\.pdf$", written)
+dir.create("Results/Benchmark", showWarnings = FALSE)
+file.rename(written[vs_others], file.path("Results/Benchmark", basename(written[vs_others])))
+file.rename(written[!vs_others], file.path(res_dir, basename(written[!vs_others])))
 ```

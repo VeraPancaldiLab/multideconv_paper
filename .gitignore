@@ -8,3 +8,9 @@
 input/Vanderbilt_scRNA/*.RData
 input/Vanderbilt_scRNA/*.h5seurat
 input/Zilionis_scRNA/*.RData
+
+# Trained pipeML models (5.5 GB); the results are read from ML_pred_*.rds and ML_info_*.rds
+output/Melanoma/ML_LODO/ML_model_*.rds
+
+# Fold files that pipeML writes to Results/ during training
+Results/fold_*.rds

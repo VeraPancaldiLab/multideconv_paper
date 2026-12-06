@@ -17,6 +17,10 @@ require(doParallel)
 library(pipeML)
 require(caret)
 set.seed(123)
+res_dir = "Results/ML_melanoma" # figures of this analysis
+dir.create(res_dir, recursive = TRUE, showWarnings = FALSE)
+run_start = Sys.time() # figures written by package functions to Results/ are moved to res_dir at the end
+model_dir = "output/Melanoma/ML_LODO" # cached models and predictions (delete a file to recompute it)
 ```
 
 Load input — six melanoma cohorts
@@ -45,17 +49,46 @@ if (!file.exists(deconv_file)) {
 }
 deconv = read.csv(deconv_file, row.names = 1, check.names = FALSE)
 
+# The BPRNACan, BPRNACanProMet, BPRNACan3DProMet and CCLE-TIL10 signatures of multideconv are in a subfolder (MCPcounter/) of
+# the package signatures that compute.deconvolution() does not read. Their estimates are computed apart, with copies in
+# output/signatures used as custom signatures, and appended to the cached deconvolution (skipped once they are in it).
+if (!any(grepl("_BPRNACan_", colnames(deconv)))) {
+  extra_names <- c("BPRNACan", "BPRNACanProMet", "BPRNACan3DProMet", "CCLE-TIL10")
+  extra_sigs <- paste0("output/signatures/", extra_names, ".txt")
+  dir.create("Results/custom_signatures", showWarnings = FALSE)
+  file.copy(extra_sigs, "Results/custom_signatures")
+  deconv_extra <- compute.deconvolution(2^counts - 1, # linear TPM
+                                       methods = c("CBSX", "Epidish", "DeconRNASeq", "DWLS"), signatures_select = extra_names,
+                                       normalized = FALSE, credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                       credentials.token = Sys.getenv("CBSX_TOKEN"), return = F, doParallel = T, workers = 2)
+  file.remove(file.path("Results/custom_signatures", basename(extra_sigs)))
+  deconv <- cbind(deconv, deconv_extra[rownames(deconv), , drop = FALSE])
+  write.csv(deconv, deconv_file)
+}
+
 shared_samples <- intersect(rownames(deconv), rownames(traitData))
 deconv         <- deconv[shared_samples, , drop = FALSE]
 traitData      <- traitData[shared_samples, , drop = FALSE]
-dir.create("output/Melanoma/ML_models", showWarnings = FALSE)
+dir.create(model_dir, showWarnings = FALSE)
 ```
 
-Feature filtering: the same unsupervised filters for all feature sets, learned on the training samples of each fold.
+Design (nested leave-one-dataset-out)
+
+- Feature sets: the subgroups, all raw deconvolution features, and each of the 45 method-signature pairs alone (the
+  choice of a user who picks a single pair).
+- Outer loop: one cohort is held out as the test set; the models are trained on the other 5.
+- Inner loop: leave-one-cohort-out on the 5 training cohorts only (train on 4, validate on 1). The hyperparameters and
+  the algorithm are chosen by the mean AUROC across the 5 validation cohorts (pipeML `inner_cv = "leave_one_cohort_out"`,
+  `cv_summary = "mean"`). The chosen model is refit on the 5 training cohorts and predicts the held-out cohort once.
+- Features of each split are learned on its training samples only: zero/CV filters, subgroups, and pooled scaling
+  (one mean and SD per feature from all training samples together, applied to the training samples and to the
+  validation or test cohort). Nothing is fitted on the validation or test cohort. No within-cohort scaling, no batch
+  correction and no pipeML preprocessing (`preprocess = FALSE`).
+
+Feature filtering: the same unsupervised filters for all feature sets, learned on the training samples of each split.
 For the subgroups they are applied by multideconv inside prepare_multideconv_folds(); for the raw deconvolution and
-the individual methods, prepare_filter_folds() applies the same multideconv filters (features with >= 90% zeros,
-then coefficient of variation < 0.1) and keeps the features individually. pipeML's own preprocessing (near-zero
-variance and correlated features) is then applied to every feature set.
+the pairs, prepare_filter_folds() applies the same multideconv filters (features with >= 90% zeros, then coefficient
+of variation < 0.1) and keeps the features individually.
 ```{r}
 filter_deconv_features <- function(mat, zero_thr = 0.9, cv_thr = 0.1) {
   mat <- mat[, colSums(mat == 0, na.rm = TRUE) < round(zero_thr * nrow(mat)), drop = FALSE]
@@ -73,7 +106,7 @@ prepare_filter_folds <- function(data, folds = NULL, bestune = NULL, ncores = NU
     return(list(cbind(features[, kept, drop = FALSE], target = target), list(features = kept), bestune))
   }
 
-  # Cross-validation: filters learned on the training samples of each fold
+  # Inner folds: filters learned on the training samples of each fold
   fold_names <- if (is.null(names(folds))) paste0("Fold", seq_along(folds)) else names(folds)
   processed_folds <- lapply(seq_along(folds), function(i) {
     train_idx <- folds[[i]]
@@ -85,320 +118,400 @@ prepare_filter_folds <- function(data, folds = NULL, bestune = NULL, ncores = NU
          rowIndex   = test_idx,
          fold_name  = fold_names[i])
   })
+  save_folds(processed_folds)
+}
 
-  # pipeML reads back every Results/fold_*.rds
+# pipeML reads back every Results/fold_*.rds
+save_folds <- function(processed_folds) {
   dir.create("Results", showWarnings = FALSE)
   file.remove(list.files("Results", pattern = "^fold_.*\\.rds$", full.names = TRUE))
-  for (i in seq_along(processed_folds)) {
-    saveRDS(processed_folds[[i]], file = file.path("Results", paste0("fold_", fold_names[i], ".rds")))
-  }
+  for (fo in processed_folds) saveRDS(fo, file = file.path("Results", paste0("fold_", fo$fold_name, ".rds")))
   invisible(processed_folds)
 }
 ```
 
-LODO analysis — Raw deconvolution
+Pooled scaling: each feature is centred and scaled with one mean and SD computed from all the training samples of the
+split together (inner fold: the 4 training cohorts; final model: the 5 training cohorts). The same values are applied
+to the validation or test cohort. The scaling is done after the filters and the subgroups (which need the proportions).
 ```{r}
-for (cohort in unique(traitData$Cohort)) {
-
-  pred_file  <- file.path(paste0("output/Melanoma/ML_models/ML_pred_Deconvolution_out_",  cohort, ".rds"))
-  model_file <- file.path(paste0("output/Melanoma/ML_models/ML_model_Deconvolution_out_", cohort, ".rds"))
-
-  if (file.exists(pred_file) && file.exists(model_file)) {
-    message("Skipping (already computed): Deconvolution / ", cohort)
-    next
-  }
-
-  traitData_test  <- traitData %>% filter(Cohort == cohort)
-  traitData_train <- traitData %>% filter(Cohort != cohort)
-
-  features_train <- deconv[rownames(traitData_train), , drop = FALSE]
-  features_test  <- deconv[rownames(traitData_test),  , drop = FALSE]
-
-  res <- compute_features.training.ML(
-    features_train               = features_train,
-    target_var                   = factor(ifelse(traitData_train$Response == "NR", "NR", "R"), levels = c("R", "NR")),
-    task_type                    = "classification",
-    trait.positive               = "R",
-    metric                       = "AUROC",
-    k_folds                      = 5,
-    n_rep                        = 10,
-    LODO                         = TRUE,
-    batch_var                    = traitData_train$Cohort,
-    file_name                    = paste0("ML_Deconvolution_out_", cohort),
-    return                       = TRUE,
-    fold_construction_fun        = prepare_filter_folds,
-    fold_construction_args_fixed = list(zero_thr = 0.9, cv_thr = 0.1)
-  )
-
-  pred <- compute_prediction(
-    model          = res$Model,
-    test_data      = features_test[, res$Custom_output$features, drop = FALSE],
-    target_var     = factor(ifelse(traitData_test$Response == "NR", "NR", "R"), levels = c("R", "NR")),
-    task_type      = "classification",
-    trait.positive = "R",
-    return         = FALSE
-  )
-
-  saveRDS(pred,      file = pred_file)
-  saveRDS(res$Model, file = model_file)
+pooled_scaling <- function(X) {
+  s <- apply(X, 2, sd)
+  s[!is.finite(s) | s == 0] <- 1 # constant feature: centred only
+  list(center = colMeans(X), scale = s)
 }
-```
 
-LODO analysis — Subgroups (fold-wise to avoid leakage)
-```{r}
-for (cohort in unique(traitData$Cohort)) {
-
-  pred_file  <- file.path(paste0("output/Melanoma/ML_models/ML_pred_Subgroups_out_",  cohort, ".rds"))
-  model_file <- file.path(paste0("output/Melanoma/ML_models/ML_model_Subgroups_out_", cohort, ".rds"))
-
-  if (file.exists(pred_file) && file.exists(model_file)) {
-    message("Skipping (already computed): Subgroups / ", cohort)
-    next
-  }
-
-  traitData_test  <- traitData %>% filter(Cohort == cohort)
-  traitData_train <- traitData %>% filter(Cohort != cohort)
-
-  deconv_train <- deconv[rownames(traitData_train), , drop = FALSE]
-  deconv_test  <- deconv[rownames(traitData_test),  , drop = FALSE]
-
-  res <- compute_features.training.ML(
-    features_train                 = deconv_train,
-    target_var                     = factor(ifelse(traitData_train$Response == "NR", "NR", "R"), levels = c("R", "NR")),
-    task_type                      = "classification",
-    trait.positive                 = "R",
-    metric                         = "AUROC",
-    k_folds                        = 5,
-    n_rep                          = 10,
-    LODO                           = TRUE,
-    batch_var                      = traitData_train$Cohort,
-    file_name                      = paste0("ML_Subgroups_out_", cohort),
-    return                         = TRUE,
-    fold_construction_fun          = prepare_multideconv_folds,
-    fold_construction_args_fixed   = list(cells_extra = NULL, batch = traitData_train$Cohort, zero_thr = 0.9, cv_thr = 0.1),
-    fold_construction_args_tunable = NULL
-  )
-
-  testing_set <- multideconv::replicate_deconvolution_subgroups(res$Custom_output, deconv_test)
-
-  pred <- compute_prediction(
-    model          = res$Model,
-    test_data      = testing_set,
-    target_var     = factor(ifelse(traitData_test$Response == "NR", "NR", "R"), levels = c("R", "NR")),
-    task_type      = "classification",
-    trait.positive = "R",
-    return         = FALSE
-  )
-
-  saveRDS(pred,      file = pred_file)
-  saveRDS(res$Model, file = model_file)
+apply_scaling <- function(X, sc) {
+  X <- as.matrix(X[, names(sc$center), drop = FALSE])
+  as.data.frame(sweep(sweep(X, 2, sc$center, "-"), 2, sc$scale, "/"))
 }
-```
 
-LODO analysis — Individual deconvolution methods
-```{r}
-individual_methods <- c("Quantiseq", "DeconRNASeq", "Epidish", "DWLS", "CBSX")
+# Wraps a fold construction function (prepare_filter_folds, prepare_multideconv_folds): builds the features as before,
+# then scales them with the mean and SD of the training samples. The final model keeps its mean and SD in the custom
+# output (Custom_output$Scaling), next to the output of the wrapped function (Custom_output$Features).
+with_pooled_scaling <- function(fold_fun) {
+  function(data, folds = NULL, bestune = NULL, ...) {
+    out <- fold_fun(data = data, folds = folds, bestune = bestune, ...)
 
-for (method in individual_methods) {
-  method_cols <- grep(paste0("^", method, "_"), colnames(deconv), value = TRUE)
-  if (length(method_cols) == 0) next
-  mat_method <- deconv[, method_cols, drop = FALSE]
-
-  for (cohort in unique(traitData$Cohort)) {
-
-    pred_file  <- file.path(paste0("output/Melanoma/ML_models/ML_pred_",  method, "_out_", cohort, ".rds"))
-    model_file <- file.path(paste0("output/Melanoma/ML_models/ML_model_", method, "_out_", cohort, ".rds"))
-
-    if (file.exists(pred_file) && file.exists(model_file)) {
-      message("Skipping (already computed): ", method, " / ", cohort)
-      next
+    # Final model: all training samples
+    if (!is.null(bestune)) {
+      f  <- setdiff(colnames(out[[1]]), "target")
+      sc <- pooled_scaling(out[[1]][, f, drop = FALSE])
+      out[[1]][, f] <- apply_scaling(out[[1]][, f, drop = FALSE], sc)
+      out[[2]] <- list(Features = out[[2]], Scaling = sc)
+      return(out)
     }
 
-    traitData_test  <- traitData %>% filter(Cohort == cohort)
-    traitData_train <- traitData %>% filter(Cohort != cohort)
+    # Inner folds: mean and SD of the training part, applied to it and to the validation cohort
+    out <- lapply(out, function(fo) {
+      f  <- setdiff(colnames(fo$train_data), "target")
+      sc <- pooled_scaling(fo$train_data[, f, drop = FALSE])
+      fo$train_data[, f] <- apply_scaling(fo$train_data[, f, drop = FALSE], sc)
+      fo$test_data <- apply_scaling(fo$test_data, sc)
+      fo
+    })
+    save_folds(out)
+  }
+}
+```
 
-    features_train <- mat_method[rownames(traitData_train), , drop = FALSE]
-    features_test  <- mat_method[rownames(traitData_test),  , drop = FALSE]
+Feature sets
+```{r}
+pairs <- unique(sub("^([^_]+_[^_]+)_.*$", "\\1", colnames(deconv))) # Method_Signature
+pair_features <- lapply(setNames(pairs, pairs), function(p) colnames(deconv)[startsWith(colnames(deconv), paste0(p, "_"))])
+# Run order: subgroups, all raw features, DeconRNASeq + LM22 (best single pair of the earlier design), then the other pairs
+pair_order   <- c("DeconRNASeq_LM22", setdiff(pairs, "DeconRNASeq_LM22"))
+feature_sets <- c(list(Subgroups = colnames(deconv), Deconvolution = colnames(deconv)), pair_features[pair_order])
+cohorts  <- unique(traitData$Cohort)
+response <- setNames(factor(ifelse(traitData$Response == "NR", "NR", "R"), levels = c("R", "NR")), rownames(traitData))
+message(length(pairs), " method-signature pairs, ", length(feature_sets), " feature sets")
+```
 
-    res <- compute_features.training.ML(
-      features_train               = features_train,
-      target_var                   = factor(ifelse(traitData_train$Response == "NR", "NR", "R"), levels = c("R", "NR")),
+Nested LODO (cached per feature set and held-out cohort in model_dir). A model that fails is reported and skipped.
+```{r}
+run_lodo <- function(set_name, cols) {
+  subgroups <- set_name == "Subgroups"
+  for (cohort in cohorts) {
+    pred_file  <- file.path(model_dir, paste0("ML_pred_",  set_name, "_out_", cohort, ".rds"))
+    model_file <- file.path(model_dir, paste0("ML_model_", set_name, "_out_", cohort, ".rds"))
+    info_file  <- file.path(model_dir, paste0("ML_info_",  set_name, "_out_", cohort, ".rds"))
+    if (file.exists(pred_file) && file.exists(info_file)) next
+    message(set_name, " / ", cohort, " (", format(Sys.time(), "%H:%M"), ")")
+
+    train_ids <- rownames(traitData)[traitData$Cohort != cohort]
+    test_ids  <- rownames(traitData)[traitData$Cohort == cohort]
+    cohort_train <- traitData[train_ids, "Cohort"]
+
+    res <- tryCatch(compute_features.training.ML(
+      features_train               = deconv[train_ids, cols, drop = FALSE],
+      target_var                   = response[train_ids],
       task_type                    = "classification",
       trait.positive               = "R",
       metric                       = "AUROC",
-      k_folds                      = 5,
-      n_rep                        = 10,
-      LODO                         = TRUE,
-      batch_var                    = traitData_train$Cohort,
-      file_name                    = paste0("ML_", method, "_out_", cohort),
+      batch_var                    = cohort_train,
+      inner_cv                     = "leave_one_cohort_out",
+      cv_summary                   = "mean",
+      file_name                    = paste0("ML_", set_name, "_out_", cohort),
       return                       = TRUE,
-      fold_construction_fun        = prepare_filter_folds,
-      fold_construction_args_fixed = list(zero_thr = 0.9, cv_thr = 0.1)
-    )
+      fold_construction_fun        = with_pooled_scaling(if (subgroups) prepare_multideconv_folds else prepare_filter_folds),
+      fold_construction_args_fixed = if (subgroups) {
+        # batch: the subgroups are formed with correlations controlling for cohort (feature values are not changed)
+        list(cells_extra = NULL, batch = cohort_train, zero_thr = 0.9, cv_thr = 0.1, ncores = 2)
+      } else {
+        list(zero_thr = 0.9, cv_thr = 0.1)
+      },
+      preprocess                   = FALSE
+    ), error = function(e) { message("  failed: ", conditionMessage(e)); NULL })
+    if (is.null(res)) next
+
+    # Held-out cohort: features learned on the 5 training cohorts, scaled with their mean and SD
+    test_features <- if (subgroups) {
+      multideconv::replicate_deconvolution_subgroups(res$Custom_output$Features, deconv[test_ids, cols, drop = FALSE])
+    } else {
+      deconv[test_ids, res$Custom_output$Features$features, drop = FALSE]
+    }
 
     pred <- compute_prediction(
       model          = res$Model,
-      test_data      = features_test[, res$Custom_output$features, drop = FALSE],
-      target_var     = factor(ifelse(traitData_test$Response == "NR", "NR", "R"), levels = c("R", "NR")),
+      test_data      = apply_scaling(test_features, res$Custom_output$Scaling),
+      target_var     = response[test_ids],
       task_type      = "classification",
       trait.positive = "R",
       return         = FALSE
     )
 
+    # Small summary of the model, used to collect the results (the model itself is large and not kept in git)
+    info <- list(Inner_mean_AUROC = mean(res$Model$resample$AUROC),
+                 Algorithm = res$Model$method,
+                 N_features = ncol(res$Model$trainingData) - 1)
     saveRDS(pred,      file = pred_file)
+    saveRDS(info,      file = info_file)
     saveRDS(res$Model, file = model_file)
   }
 }
+
+for (set_name in names(feature_sets)) run_lodo(set_name, feature_sets[[set_name]])
 ```
 
-Reconstruct results from cached RDS files
+Collect results: AUROC on each held-out cohort with its 95% CI (from pipeML), inner mean AUROC (5 validation cohorts)
+and algorithm of each model
 ```{r}
-individual_methods <- c("Quantiseq", "DeconRNASeq", "Epidish", "DWLS", "CBSX")
-ml_feature_names   <- c("Deconvolution", "Subgroups", individual_methods)
-cohort_names       <- unique(traitData$Cohort)
+read_result <- function(set_name, cohort) {
+  pred_file <- file.path(model_dir, paste0("ML_pred_", set_name, "_out_", cohort, ".rds"))
+  info_file <- file.path(model_dir, paste0("ML_info_", set_name, "_out_", cohort, ".rds"))
+  if (!file.exists(pred_file)) return(NULL)
+  x    <- readRDS(pred_file)$AUC$AUROC
+  info <- readRDS(info_file)
+  tibble::tibble(Feature_set = set_name, Cohort = cohort,
+                 AUROC = if (is.list(x)) x$estimate else as.numeric(x),
+                 AUROC_lower = if (is.list(x)) unname(x$lower) else NA_real_,
+                 AUROC_upper = if (is.list(x)) unname(x$upper) else NA_real_,
+                 Inner_mean_AUROC = info$Inner_mean_AUROC,
+                 Algorithm = info$Algorithm,
+                 N_features = info$N_features)
+}
+df_perf <- list()
+for (s in names(feature_sets)) {
+  for (co in cohorts) {
+    df_perf[[paste(s, co)]] <- read_result(s, co)
+  }
+}
+df_perf <- do.call(rbind, df_perf)
+df_perf$Type <- dplyr::case_when(df_perf$Feature_set == "Subgroups" ~ "Subgroups",
+                                 df_perf$Feature_set == "Deconvolution" ~ "All deconvolution features",
+                                 TRUE ~ "Single method-signature pair")
 
-results_ml <- lapply(setNames(ml_feature_names, ml_feature_names), function(feat) {
-  lapply(setNames(cohort_names, cohort_names), function(cohort) {
-    pred_file <- file.path(paste0("output/Melanoma/ML_models/ML_pred_", feat, "_out_", cohort, ".rds"))
-    list(Prediction = readRDS(pred_file))
-  })
-})
+missing <- setdiff(as.vector(outer(names(feature_sets), cohorts, paste, sep = " / ")),
+                   paste(df_perf$Feature_set, df_perf$Cohort, sep = " / "))
+if (length(missing) > 0) warning(length(missing), " models missing: ", paste(missing, collapse = ", "))
 
-saveRDS(results_ml, file = file.path("output/Melanoma/ML_models", "ML_results_Melanoma_LODO.rds"))
+# Where the subgroups land among the 45 pairs on each held-out cohort
+rank_subgroups <- df_perf %>%
+  dplyr::group_by(Cohort) %>%
+  dplyr::summarise(Subgroups = AUROC[Feature_set == "Subgroups"],
+                   Deconvolution = AUROC[Feature_set == "Deconvolution"],
+                   Pairs_median = median(AUROC[Type == "Single method-signature pair"]),
+                   Pairs_below_subgroups = mean(AUROC[Type == "Single method-signature pair"] < Subgroups),
+                   .groups = "drop")
+print(rank_subgroups)
+
+write.csv(df_perf, file.path(model_dir, "LODO_AUROC_per_cohort.csv"), row.names = FALSE)
+write.csv(rank_subgroups, file.path(model_dir, "LODO_subgroups_vs_pairs.csv"), row.names = FALSE)
 ```
 
-Plot LODO results
+Plot: AUROC on each held-out cohort, 45 pairs (grey) vs subgroups and all deconvolution features with their 95% CI.
+Shaded: range of the AUROC of a model without signal (2.5th-97.5th percentile over 1000 shuffles of the labels of the
+held-out cohort; for the mean over the cohorts, the mean of one shuffle per cohort)
 ```{r}
 require(ggplot2)
-require(forcats)
-require(purrr)
-
-results_ml <- readRDS(file.path("output/Melanoma/ML_models", "ML_results_Melanoma_LODO.rds"))
-
-df_perf <- purrr::imap_dfr(
-  results_ml,
-  function(feature_list, feature_name) {
-    purrr::imap_dfr(
-      feature_list,
-      function(cohort_res, cohort_name) {
-        tibble::tibble(
-          Feature = feature_name,
-          Cohort  = cohort_name,
-          AUROC   = {
-            x <- cohort_res$Prediction$AUC$AUROC
-            if (is.list(x)) x$estimate %||% x$mean else as.numeric(x)
-          }
-        )
-      }
-    )
-  }
-) %>%
-  dplyr::mutate(
-    Feature = forcats::fct_reorder(Feature, tidyr::replace_na(AUROC, 0), .fun = mean, .desc = TRUE)
-  )
-
-feature_means <- df_perf %>%
-  dplyr::group_by(Feature) %>%
-  dplyr::summarise(mean_AUROC = mean(AUROC, na.rm = TRUE), .groups = "drop")
-
-feature_labels <- setNames(
-  paste0(feature_means$Feature, "\n(mean = ", round(feature_means$mean_AUROC, 3), ")"),
-  feature_means$Feature
-)
-
-p_lodo <- ggplot(df_perf, aes(x = Feature, y = AUROC)) +
-  geom_violin(fill = "grey85", color = "grey60", trim = FALSE, width = 0.7) +
-  geom_boxplot(width = 0.15, outlier.shape = NA, color = "black", fill = "white") +
-  geom_jitter(aes(color = Cohort), width = 0.08, size = 2.2, alpha = 0.7) +
-  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey40") +
-  scale_y_continuous(limits = c(0.2, 1), breaks = seq(0.2, 1, by = 0.1)) +
-  scale_x_discrete(labels = feature_labels, expand = expansion(add = 0.5)) +
-  labs(y = "AUROC", x = NULL, title = "Cross-cohort LODO prediction — deconvolution features") +
-  theme_classic(base_size = 14) +
-  theme(
-    legend.position  = "right",
-    axis.text.x      = element_text(angle = 30, hjust = 1),
-    plot.title       = element_text(face = "bold")
-  )
-
-pdf("Results/AUROC_LODO_melanoma.pdf", width = 14, height = 6)
-print(p_lodo)
-dev.off()
-print(p_lodo)
-```
-
-Per-cohort AUROC heatmap — Subgroups vs. individual methods
-```{r}
-p_heat <- ggplot(df_perf, aes(x = Feature, y = Cohort, fill = AUROC)) +
-  geom_tile(color = "white", linewidth = 0.6) +
-  geom_text(aes(label = round(AUROC, 2)), size = 3.2) +
-  scale_fill_gradient2(low = "#2166ac", mid = "white", high = "#d73027",
-                       midpoint = 0.5, limits = c(0.3, 0.8), oob = scales::squish,
-                       name = "AUROC") +
-  geom_vline(xintercept = 1.5, linetype = "dashed", color = "black", linewidth = 0.8) +
-  labs(x = NULL, y = NULL,
-       title = "LODO prediction performance per cohort",
-       subtitle = "Subgroups (multideconv) vs. individual deconvolution methods") +
-  theme_classic(base_size = 13) +
-  theme(
-    axis.text.x   = element_text(angle = 30, hjust = 1),
-    plot.title    = element_text(face = "bold"),
-    plot.subtitle = element_text(color = "grey40")
-  )
-
-pdf("Results/Heatmap_LODO_melanoma.pdf", width = 10, height = 4)
-print(p_heat)
-dev.off()
-print(p_heat)
-```
-
-CV resampling comparison (pooled across LODO cohorts)
-```{r}
-load_cv_auroc <- function(pattern, feature) {
-  files <- list.files("output/Melanoma/ML_models/", pattern = pattern, full.names = TRUE)
-  purrr::map_dfr(files, function(f) {
-    m <- readRDS(f)
-    tibble::tibble(Feature = feature, AUROC = m$resample$AUROC)
-  })
+auc_rank <- function(score, y) {
+  r <- rank(score); n1 <- sum(y); n0 <- length(y) - n1
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
 }
+n_perm <- 1000
+set.seed(123)
+null_auc <- sapply(cohorts, function(co) {
+  y <- as.integer(response[rownames(traitData)[traitData$Cohort == co]] == "R")
+  replicate(n_perm, auc_rank(seq_along(y), sample(y)))
+}) # permutations x cohorts
+df_chance <- tibble::tibble(Cohort = factor(c(cohorts, "Mean"), levels = c(cohorts, "Mean")),
+                            lower = c(apply(null_auc, 2, quantile, 0.025), quantile(rowMeans(null_auc), 0.025)),
+                            upper = c(apply(null_auc, 2, quantile, 0.975), quantile(rowMeans(null_auc), 0.975))) %>%
+  dplyr::mutate(x = as.integer(Cohort))
+print(df_chance)
 
-individual_methods <- c("Quantiseq", "DeconRNASeq", "Epidish", "DWLS", "CBSX")
+type_cols   <- c("Subgroups" = "#f47230", "All deconvolution features" = "#257de0")
+type_shapes <- c("Subgroups" = 23, "All deconvolution features" = 24)
 
-cv_df <- dplyr::bind_rows(
-  load_cv_auroc("^ML_model_Deconvolution_out_.*\\.rds$", "All methods (raw)"),
-  load_cv_auroc("^ML_model_Subgroups_out_.*\\.rds$",     "All methods (grouped)"),
-  purrr::map_dfr(individual_methods, function(m) {
-    load_cv_auroc(paste0("^ML_model_", m, "_out_.*\\.rds$"), m)
-  })
-) %>%
-  dplyr::mutate(Feature = forcats::fct_reorder(Feature, AUROC, .fun = mean, .desc = TRUE))
+df_mean <- df_perf %>%
+  dplyr::group_by(Feature_set, Type) %>%
+  dplyr::summarise(AUROC = mean(AUROC), .groups = "drop") %>%
+  dplyr::mutate(Cohort = "Mean")
+df_plot <- dplyr::bind_rows(df_perf, df_mean) %>%
+  dplyr::mutate(Cohort = factor(Cohort, levels = c(cohorts, "Mean")))
+df_pairs <- df_plot %>% dplyr::filter(Type == "Single method-signature pair")
+df_multi <- df_plot %>% dplyr::filter(Type != "Single method-signature pair")
 
-cv_medians <- cv_df %>%
-  dplyr::group_by(Feature) %>%
-  dplyr::summarise(mean_AUROC = mean(AUROC, na.rm = TRUE), .groups = "drop")
+dodge <- position_dodge(width = 0.45)
+p_cohort <- ggplot(df_pairs, aes(x = Cohort, y = AUROC)) +
+  geom_blank() +
+  geom_rect(data = df_chance, aes(xmin = x - 0.42, xmax = x + 0.42, ymin = lower, ymax = upper),
+            inherit.aes = FALSE, fill = "#eceae4") +
+  geom_hline(yintercept = 0.5, linetype = "dashed", linewidth = 0.4, colour = "#898781") +
+  geom_boxplot(width = 0.5, outlier.shape = NA, colour = "#898781", fill = NA, linewidth = 0.4) +
+  geom_point(position = position_jitter(width = 0.12, height = 0, seed = 1), size = 1.4, colour = "#c3c2b7") +
+  geom_errorbar(data = df_multi, aes(ymin = AUROC_lower, ymax = AUROC_upper, colour = Type, group = Type),
+                width = 0, linewidth = 0.7, position = dodge, na.rm = TRUE) +
+  geom_point(data = df_multi, aes(fill = Type, shape = Type, group = Type), size = 3.2, colour = "white", stroke = 0.6,
+             position = dodge) +
+  scale_colour_manual(values = type_cols, guide = "none") +
+  scale_fill_manual(values = type_cols, name = NULL) +
+  scale_shape_manual(values = type_shapes, name = NULL) +
+  geom_vline(xintercept = length(cohorts) + 0.5, linewidth = 0.3, colour = "#c3c2b7") +
+  scale_y_continuous(breaks = seq(0.1, 1, 0.1)) +
+  coord_cartesian(ylim = c(0.15, 1)) + # zoom only: no CI bar or point is dropped
+  labs(x = "Held-out cohort", y = "AUROC on the held-out cohort",
+       title = "Nested leave-one-dataset-out prediction of response (melanoma)",
+       subtitle = paste0("Grey points: each of the ", length(pairs), " method-signature pairs alone (box: their distribution). ",
+                         "Bars: 95% CI.\nShaded: AUROC reached by chance (95% of 1000 label shuffles)")) +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "top", plot.title = element_text(face = "bold"),
+        plot.subtitle = element_text(colour = "#52514e"))
 
-cv_labels <- setNames(
-  paste0(cv_medians$Feature, "\n(mean = ", round(cv_medians$mean_AUROC, 2), ")"),
-  cv_medians$Feature
-)
-
-p_cv <- ggplot(cv_df, aes(x = Feature, y = AUROC)) +
-  geom_violin(fill = "grey85", color = "grey60", trim = FALSE, width = 0.9) +
-  geom_boxplot(width = 0.18, outlier.shape = NA, color = "black", fill = "white") +
-  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey40") +
-  scale_y_continuous(limits = c(0.2, 1.1), breaks = seq(0.2, 1, by = 0.1)) +
-  scale_x_discrete(labels = cv_labels) +
-  labs(y = "AUROC", x = NULL, title = "CV resampling performance (pooled across LODO cohorts)") +
-  theme_classic(base_size = 14) +
-  theme(
-    legend.position = "right",
-    axis.text.x     = element_text(angle = 30, hjust = 1),
-    plot.title      = element_text(face = "bold")
-  )
-
-pdf("Results/AUROC_CV_methods.pdf", width = 14, height = 6)
-print(p_cv)
+pdf(file.path(res_dir, "AUROC_LODO_subgroups_vs_pairs.pdf"), width = 9, height = 5.5)
+print(p_cohort)
 dev.off()
-print(p_cv)
+print(p_cohort)
 ```
 
+Plot: the best pair changes with the held-out cohort. Left: rank among the 45 method-signature pairs (1 = highest AUROC) of the pair that wins each held-out cohort, on every cohort, with a permutation p-value adjusted for the 45 pairs (max-T): the share of label permutations of the held-out cohort in which the best of the 45 pairs reaches the observed AUROC. For the winner of a cohort it is the chance that the best of 45 pairs does as well. Right: agreement between held-out cohorts on which pairs perform well (Spearman of the 45 pair AUROCs between every two cohorts)
+```{r}
+df_pairs_only <- df_perf %>% dplyr::filter(Type == "Single method-signature pair")
+df_ranks <- df_pairs_only %>%
+  dplyr::group_by(Cohort) %>%
+  dplyr::mutate(Rank = rank(-AUROC, ties.method = "min")) %>%
+  dplyr::ungroup()
+n_pairs <- length(unique(df_ranks$Feature_set))
+
+# winner of each cohort (columns and rows in the same order, so the 1s lie on the diagonal)
+winners <- df_ranks %>%
+  dplyr::group_by(Cohort) %>% dplyr::slice_max(AUROC, n = 1, with_ties = FALSE) %>% dplyr::ungroup() %>%
+  dplyr::mutate(Cohort = factor(Cohort, levels = cohorts)) %>% dplyr::arrange(Cohort)
+print(winners %>% dplyr::select(Cohort, Feature_set, AUROC))
+
+# Permutation p-values adjusted for the 45 pairs (max-T), from the saved held-out predictions (auc_rank, n_perm: above)
+set.seed(123)
+df_perm <- purrr::map_dfr(cohorts, function(co) {
+  test_ids <- rownames(traitData)[traitData$Cohort == co]
+  y <- as.integer(response[test_ids] == "R")
+  S <- sapply(pairs, function(s) readRDS(file.path(model_dir, paste0("ML_pred_", s, "_out_", co, ".rds")))$Predictions$yes)
+  obs <- apply(S, 2, auc_rank, y = y)
+  null_max <- replicate(n_perm, max(apply(S, 2, auc_rank, y = sample(y))))
+  tibble::tibble(Feature_set = pairs, Cohort = co, AUROC_perm = obs,
+                 p_adj = vapply(obs, function(o) (1 + sum(null_max >= o)) / (1 + n_perm), numeric(1)))
+})
+df_ranks <- dplyr::left_join(df_ranks, df_perm, by = c("Feature_set", "Cohort"))
+stopifnot(max(abs(df_ranks$AUROC - df_ranks$AUROC_perm)) < 1e-8) # predictions in the same order as the labels
+print(df_ranks %>% dplyr::semi_join(winners, by = c("Feature_set", "Cohort")) %>% dplyr::select(Cohort, Feature_set, AUROC, p_adj))
+write.csv(df_ranks %>% dplyr::select(Feature_set, Cohort, AUROC, Rank, p_adj),
+          file.path(model_dir, "LODO_pairs_rank_permutation_p.csv"), row.names = FALSE)
+
+row_order <- unique(winners$Feature_set)
+df_heat <- df_ranks %>%
+  dplyr::filter(Feature_set %in% row_order) %>%
+  dplyr::mutate(Feature_set = factor(Feature_set, levels = rev(row_order)),
+                Cohort = factor(Cohort, levels = cohorts),
+                p_label = paste0("(", ifelse(p_adj < 0.001, "<0.001", ifelse(p_adj < 0.01, sprintf("%.3f", p_adj), sprintf("%.2f", p_adj))), ")"))
+
+p_best <- ggplot(df_heat, aes(x = Cohort, y = Feature_set, fill = Rank)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = Rank, colour = Rank <= n_pairs / 2), size = 3.8, nudge_y = 0.14) +
+  geom_text(aes(label = p_label, colour = Rank <= n_pairs / 2), size = 2.7, nudge_y = -0.2) +
+  scale_colour_manual(values = c(`TRUE` = "white", `FALSE` = "#0b0b0b"), guide = "none") +
+  scale_fill_gradient(low = "#1c4f8f", high = "#eef2f7", limits = c(1, n_pairs),
+                      breaks = c(1, 10, 20, 30, 40, n_pairs), name = paste0("Rank among\n", n_pairs, " pairs")) +
+  labs(x = "Held-out cohort", y = NULL, title = "The best pair changes with the held-out cohort",
+       subtitle = paste0("Rank (permutation p-value adjusted for the ", n_pairs, " pairs)")) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(), plot.title = element_text(face = "bold"),
+        plot.subtitle = element_text(colour = "#52514e"),
+        plot.title.position = "plot", axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Agreement between held-out cohorts in pair performance
+auc_wide <- df_pairs_only %>%
+  dplyr::select(Feature_set, Cohort, AUROC) %>%
+  tidyr::pivot_wider(names_from = Cohort, values_from = AUROC)
+cohort_rho <- cor(as.matrix(auc_wide[, cohorts]), method = "spearman")
+mean_rho <- mean(cohort_rho[upper.tri(cohort_rho)])
+cat("Mean Spearman between cohorts:", round(mean_rho, 2), "\n")
+df_rho <- as.data.frame(as.table(cohort_rho)) %>%
+  dplyr::rename(Cohort1 = Var1, Cohort2 = Var2, rho = Freq) %>%
+  dplyr::filter(as.integer(Cohort1) > as.integer(Cohort2)) %>%
+  dplyr::mutate(Cohort1 = factor(Cohort1, levels = rev(cohorts)), Cohort2 = factor(Cohort2, levels = cohorts))
+
+p_agree <- ggplot(df_rho, aes(x = Cohort2, y = Cohort1, fill = rho)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = sprintf("%.2f", round(rho, 2) + 0)), size = 3.8, colour = "#0b0b0b") +
+  scale_fill_gradient2(low = "#c2410c", mid = "#f0efea", high = "#1c4f8f", midpoint = 0,
+                       limits = c(-1, 1), name = "Spearman\nrho") +
+  labs(x = NULL, y = NULL, title = "Cohorts disagree on which pairs perform well",
+       subtitle = paste0("Rank agreement of the ", n_pairs, " pairs between cohorts: mean rho = ",
+                         sprintf("%.2f", mean_rho))) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(), plot.title = element_text(face = "bold"),
+        plot.subtitle = element_text(colour = "#52514e"),
+        plot.title.position = "plot", axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_best_agree <- patchwork::wrap_plots(p_best, p_agree, nrow = 1, widths = c(1, 1))
+pdf(file.path(res_dir, "AUROC_LODO_best_pair_per_cohort.pdf"), width = 14, height = 5)
+print(p_best_agree)
+dev.off()
+print(p_best_agree)
+```
+
+Plot: a pair chosen from the training cohorts vs the subgroups. For each held-out cohort, the pair with the highest mean AUROC on the inner validation cohorts (training cohorts only), as a user would choose it, and its AUROC on the held-out cohort. The statistic printed below (not plotted) supports the text: whether the inner validation AUROC of the pairs predicts their held-out AUROC (Spearman)
+```{r}
+# Inner validation vs held-out AUROC of the 45 pairs, per held-out cohort
+inner_vs_heldout <- df_pairs_only %>%
+  dplyr::group_by(Cohort) %>%
+  dplyr::summarise(rho = cor(Inner_mean_AUROC, AUROC, method = "spearman"),
+                   p = cor.test(Inner_mean_AUROC, AUROC, method = "spearman", exact = FALSE)$p.value,
+                   .groups = "drop")
+print(inner_vs_heldout)
+chosen <- df_pairs_only %>%
+  dplyr::group_by(Cohort) %>%
+  dplyr::slice_max(Inner_mean_AUROC, n = 1, with_ties = FALSE) %>%
+  dplyr::ungroup()
+df_choice <- dplyr::bind_rows(
+  chosen %>% dplyr::transmute(Cohort, AUROC, AUROC_lower, AUROC_upper, Group = "Pair chosen from the training cohorts"),
+  df_perf %>% dplyr::filter(Type == "Subgroups") %>%
+    dplyr::transmute(Cohort, AUROC, AUROC_lower, AUROC_upper, Group = "Subgroups"))
+df_choice <- dplyr::bind_rows(df_choice,
+                              df_choice %>% dplyr::group_by(Group) %>%
+                                dplyr::summarise(AUROC = mean(AUROC), .groups = "drop") %>%
+                                dplyr::mutate(Cohort = "Mean"))
+print(tidyr::pivot_wider(df_choice %>% dplyr::select(Cohort, Group, AUROC), names_from = Group, values_from = AUROC))
+choice_labels <- c(setNames(paste0(chosen$Cohort, "\n", chosen$Feature_set), chosen$Cohort), Mean = "Mean")
+df_choice <- df_choice %>%
+  dplyr::mutate(Cohort = factor(Cohort, levels = rev(c(cohorts, "Mean"))),
+                y = as.integer(Cohort) + ifelse(Group == "Subgroups", -0.15, 0.15))
+choice_cols   <- c("Pair chosen from the training cohorts" = "#8a3ffc", "Subgroups" = "#f47230")
+choice_shapes <- c("Pair chosen from the training cohorts" = 22, "Subgroups" = 23)
+
+p_choice <- ggplot(df_choice, aes(y = y, x = AUROC)) +
+  geom_vline(xintercept = 0.5, linetype = "dashed", linewidth = 0.3, colour = "#898781") +
+  geom_hline(yintercept = 1.5, linewidth = 0.3, colour = "#c3c2b7") +
+  geom_errorbar(aes(xmin = AUROC_lower, xmax = AUROC_upper, colour = Group), width = 0, linewidth = 0.7,
+                orientation = "y", na.rm = TRUE) +
+  geom_point(aes(fill = Group, shape = Group), size = 3.2, colour = "white", stroke = 0.5) +
+  scale_colour_manual(values = choice_cols, guide = "none") +
+  scale_fill_manual(values = choice_cols, name = NULL) +
+  scale_shape_manual(values = choice_shapes, name = NULL) +
+  scale_y_continuous(breaks = seq_along(levels(df_choice$Cohort)), labels = choice_labels[levels(df_choice$Cohort)],
+                     expand = expansion(add = 0.5)) +
+  scale_x_continuous(breaks = seq(0.1, 1, 0.1)) +
+  coord_cartesian(xlim = c(0.1, 1)) + # zoom only: CI bars that reach below 0.2 are kept
+  labs(y = NULL, x = "AUROC on the held-out cohort (95% CI)",
+       title = "Pair chosen from the training cohorts vs subgroups") +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "top", plot.title = element_text(face = "bold"),
+        plot.title.position = "plot", legend.justification = "left",
+        axis.text.y = element_text(size = 9),
+        panel.grid.major.x = element_line(colour = "#eceae4", linewidth = 0.3))
+
+pdf(file.path(res_dir, "AUROC_LODO_pair_selection.pdf"), width = 7, height = 5.5)
+print(p_choice)
+dev.off()
+print(p_choice)
+```
+
+Figures written to Results/ by package functions during this run are moved: pipeML's cross-validation plots of each model are diagnostics, kept with the models in output/
+```{r move-figures}
+# pipeML writes the cross-validation plots of each model to Results/: one subfolder for them
+cv_dir = file.path(model_dir, "CV_plots")
+dir.create(cv_dir, showWarnings = FALSE)
+written = list.files("Results", pattern = "\\.pdf$", full.names = TRUE)
+written = written[file.mtime(written) >= run_start]
+cv_plots = grepl("^(AUROC|AUPRC)_CV_methods_ML_", basename(written))
+file.rename(written[cv_plots], file.path(cv_dir, basename(written[cv_plots])))
+file.rename(written[!cv_plots], file.path(res_dir, basename(written[!cv_plots])))
+```

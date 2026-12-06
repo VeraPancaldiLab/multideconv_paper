@@ -282,51 +282,6 @@
       ],
       "Hash": "ff5405839d955a3f90891f45d70ce9a8"
     },
-    "CellTFusion": {
-      "Package": "CellTFusion",
-      "Version": "0.0.1",
-      "Source": "GitHub",
-      "RemoteType": "github",
-      "RemoteHost": "api.github.com",
-      "RemoteUsername": "VeraPancaldiLab",
-      "RemoteRepo": "CellTFusion",
-      "RemoteRef": "b15c7d86513459e5b2c8b61afe11d0a291df49ab",
-      "RemoteSha": "b15c7d86513459e5b2c8b61afe11d0a291df49ab",
-      "Remotes": "VeraPancaldiLab/multideconv, saezlab/OmnipathR@devel",
-      "Requirements": [
-        "ADImpute",
-        "AnnotationDbi",
-        "GSVA",
-        "MASS",
-        "R",
-        "RColorBrewer",
-        "WGCNA",
-        "colorspace",
-        "decoupleR",
-        "dendextend",
-        "dplyr",
-        "dynamicTreeCut",
-        "ggplot2",
-        "ggpubr",
-        "gplots",
-        "grDevices",
-        "graphics",
-        "matrixStats",
-        "multideconv",
-        "org.Hs.eg.db",
-        "parallel",
-        "pheatmap",
-        "ppcor",
-        "rstatix",
-        "scales",
-        "stats",
-        "tibble",
-        "tidyr",
-        "utils",
-        "withr"
-      ],
-      "Hash": "405f0f9e1c1c40d452747b41c8df19fb"
-    },
     "ComICS": {
       "Package": "ComICS",
       "Version": "1.0.4",
@@ -379,23 +334,6 @@
         "methods"
       ],
       "Hash": "065ae649b05f1ff66bb0c793107508f5"
-    },
-    "DT": {
-      "Package": "DT",
-      "Version": "0.33",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Requirements": [
-        "crosstalk",
-        "htmltools",
-        "htmlwidgets",
-        "httpuv",
-        "jquerylib",
-        "jsonlite",
-        "magrittr",
-        "promises"
-      ],
-      "Hash": "64ff3427f559ce3f2597a4fe13255cb6"
     },
     "DWLS": {
       "Package": "DWLS",
@@ -575,33 +513,6 @@
       ],
       "Hash": "c7b4a49c7f435d0a67bb1e127e953d75"
     },
-    "FactoMineR": {
-      "Package": "FactoMineR",
-      "Version": "2.11",
-      "Source": "Repository",
-      "Repository": "RSPM",
-      "Requirements": [
-        "DT",
-        "MASS",
-        "R",
-        "car",
-        "cluster",
-        "ellipse",
-        "emmeans",
-        "flashClust",
-        "ggplot2",
-        "ggrepel",
-        "grDevices",
-        "graphics",
-        "lattice",
-        "leaps",
-        "multcompView",
-        "scatterplot3d",
-        "stats",
-        "utils"
-      ],
-      "Hash": "54fc333adf872599b177a62d5759892a"
-    },
     "Formula": {
       "Package": "Formula",
       "Version": "1.2-5",
@@ -631,17 +542,6 @@
         "xml2"
       ],
       "Hash": "58fcaef94e52f4d6053eb4f8fd4a479d"
-    },
-    "GO.db": {
-      "Package": "GO.db",
-      "Version": "3.18.0",
-      "Source": "Bioconductor",
-      "Requirements": [
-        "AnnotationDbi",
-        "R",
-        "methods"
-      ],
-      "Hash": "1ec786f8b958a01ceb245883701873b1"
     },
     "GPfit": {
       "Package": "GPfit",
@@ -1164,7 +1064,7 @@
       "Package": "RSQLite",
       "Version": "2.3.11",
       "Source": "Repository",
-      "Repository": "CRAN",
+      "Repository": "P3M",
       "Requirements": [
         "DBI",
         "R",
@@ -1294,6 +1194,13 @@
         "R"
       ],
       "Hash": "3cf103db29d75af0221d71946509a30c"
+    },
+    "RhpcBLASctl": {
+      "Package": "RhpcBLASctl",
+      "Version": "0.23-42",
+      "Source": "Repository",
+      "Repository": "RSPM",
+      "Hash": "c966ea2957ff75e77afa5c908dfc89e1"
     },
     "Rtsne": {
       "Package": "Rtsne",
@@ -1624,33 +1531,6 @@
         "utils"
       ],
       "Hash": "caee529bf9710ff6fe1776612fcaa266"
-    },
-    "WGCNA": {
-      "Package": "WGCNA",
-      "Version": "1.73",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Requirements": [
-        "AnnotationDbi",
-        "GO.db",
-        "Hmisc",
-        "R",
-        "Rcpp",
-        "doParallel",
-        "dynamicTreeCut",
-        "fastcluster",
-        "foreach",
-        "grDevices",
-        "impute",
-        "matrixStats",
-        "parallel",
-        "preprocessCore",
-        "splines",
-        "stats",
-        "survival",
-        "utils"
-      ],
-      "Hash": "3a4ab8eb2e13be6a16487c32750724b5"
     },
     "XML": {
       "Package": "XML",
@@ -2596,17 +2476,6 @@
       ],
       "Hash": "6d7b942d8f615705f89a7883998fc839"
     },
-    "dynamicTreeCut": {
-      "Package": "dynamicTreeCut",
-      "Version": "1.63-1",
-      "Source": "Repository",
-      "Repository": "RSPM",
-      "Requirements": [
-        "R",
-        "stats"
-      ],
-      "Hash": "11d27b7a5f49a221224f56134f06b1f9"
-    },
     "e1071": {
       "Package": "e1071",
       "Version": "1.7-16",
@@ -2640,18 +2509,6 @@
       ],
       "Hash": "a0405c7890708dcb53809d46758800f4"
     },
-    "ellipse": {
-      "Package": "ellipse",
-      "Version": "0.5.0",
-      "Source": "Repository",
-      "Repository": "RSPM",
-      "Requirements": [
-        "R",
-        "graphics",
-        "stats"
-      ],
-      "Hash": "4aa52573ccedf7dc635a0eb471944a36"
-    },
     "ellipsis": {
       "Package": "ellipsis",
       "Version": "0.3.2",
@@ -2663,34 +2520,6 @@
       ],
       "Hash": "bb0eec2fe32e88d9e2836c2f73ea2077"
     },
-    "emmeans": {
-      "Package": "emmeans",
-      "Version": "1.11.1",
-      "Source": "Repository",
-      "Repository": "CRAN",
-      "Requirements": [
-        "R",
-        "estimability",
-        "graphics",
-        "methods",
-        "mvtnorm",
-        "numDeriv",
-        "stats",
-        "utils"
-      ],
-      "Hash": "fb6ababbe8f7f753969c2026e8ec6dbe"
-    },
-    "estimability": {
-      "Package": "estimability",
-      "Version": "1.5.1",
-      "Source": "Repository",
-      "Repository": "RSPM",
-      "Requirements": [
-        "R",
-        "stats"
-      ],
-      "Hash": "21ec52af13afbcab1cb317567b639b0a"
-    },
     "evaluate": {
       "Package": "evaluate",
       "Version": "1.0.3",
@@ -2700,27 +2529,6 @@
         "R"
       ],
       "Hash": "e9651417729bbe7472e32b5027370e79"
-    },
-    "factoextra": {
-      "Package": "factoextra",
-      "Version": "1.0.7",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Requirements": [
-        "FactoMineR",
-        "R",
-        "abind",
-        "cluster",
-        "dendextend",
-        "ggplot2",
-        "ggpubr",
-        "ggrepel",
-        "grid",
-        "reshape2",
-        "stats",
-        "tidyr"
-      ],
-      "Hash": "e95f1aed34b3f0a15a0c308175ee4c80"
     },
     "fansi": {
       "Package": "fansi",
@@ -2740,16 +2548,6 @@
       "Source": "Repository",
       "Repository": "RSPM",
       "Hash": "680887028577f3fa2a81e410ed0d6e42"
-    },
-    "fastcluster": {
-      "Package": "fastcluster",
-      "Version": "1.2.6",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Requirements": [
-        "R"
-      ],
-      "Hash": "2ed9ecb93023f39a449726ed4d43dff8"
     },
     "fastmap": {
       "Package": "fastmap",
@@ -2828,16 +2626,6 @@
       ],
       "Hash": "f50ccd3ea757fa25ae15b1e2f7f7275f"
     },
-    "flashClust": {
-      "Package": "flashClust",
-      "Version": "1.01-2",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Requirements": [
-        "R"
-      ],
-      "Hash": "09fb526c49460c4933bc077db6eba924"
-    },
     "fontawesome": {
       "Package": "fontawesome",
       "Version": "0.5.3",
@@ -2849,22 +2637,6 @@
         "rlang"
       ],
       "Hash": "bd1297f9b5b1fc1372d19e2c4cd82215"
-    },
-    "forcats": {
-      "Package": "forcats",
-      "Version": "1.0.1",
-      "Source": "Repository",
-      "Repository": "RSPM",
-      "Requirements": [
-        "R",
-        "cli",
-        "glue",
-        "lifecycle",
-        "magrittr",
-        "rlang",
-        "tibble"
-      ],
-      "Hash": "f884a14605c6a9eb01db676eee793ba7"
     },
     "foreach": {
       "Package": "foreach",
@@ -3024,37 +2796,6 @@
         "zip"
       ],
       "Hash": "b886f9838f82444c47a9962adc5ab8e8"
-    },
-    "ggfittext": {
-      "Package": "ggfittext",
-      "Version": "0.10.4",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Requirements": [
-        "R",
-        "cli",
-        "ggplot2",
-        "grid",
-        "gridtext",
-        "shades",
-        "stringi"
-      ],
-      "Hash": "34e5af6489c60495f9f58e7f494eaf67"
-    },
-    "gggenes": {
-      "Package": "gggenes",
-      "Version": "0.7.0",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Requirements": [
-        "R",
-        "cli",
-        "ggfittext",
-        "ggplot2",
-        "grid",
-        "rlang"
-      ],
-      "Hash": "4f175953a3bad05b3514333fc159d34f"
     },
     "ggplot2": {
       "Package": "ggplot2",
@@ -3380,6 +3121,28 @@
       ],
       "Hash": "3925b503926399e7f9ae563faf11da4d"
     },
+    "harmony": {
+      "Package": "harmony",
+      "Version": "2.0.5",
+      "Source": "Repository",
+      "Repository": "P3M",
+      "Requirements": [
+        "Matrix",
+        "R",
+        "Rcpp",
+        "RcppArmadillo",
+        "RcppProgress",
+        "RhpcBLASctl",
+        "cli",
+        "cowplot",
+        "dplyr",
+        "ggplot2",
+        "methods",
+        "rlang",
+        "tibble"
+      ],
+      "Hash": "a630eb78f9056e356d63166c7971e9f9"
+    },
     "hdf5r": {
       "Package": "hdf5r",
       "Version": "1.3.16",
@@ -3607,15 +3370,6 @@
       ],
       "Hash": "8de1a46ea83db7ac404fb0d7142c3cf9"
     },
-    "impute": {
-      "Package": "impute",
-      "Version": "1.76.0",
-      "Source": "Bioconductor",
-      "Requirements": [
-        "R"
-      ],
-      "Hash": "016250b0883de5d493207afe75fd72dc"
-    },
     "ini": {
       "Package": "ini",
       "Version": "0.3.1",
@@ -3824,13 +3578,6 @@
         "R"
       ],
       "Hash": "d908914ae53b04d4c0c0fd72ecc35370"
-    },
-    "leaps": {
-      "Package": "leaps",
-      "Version": "3.2",
-      "Source": "Repository",
-      "Repository": "RSPM",
-      "Hash": "06ddb0b69b0714ae929b1b6029d6faf0"
     },
     "leiden": {
       "Package": "leiden",
@@ -4225,16 +3972,6 @@
       ],
       "Hash": "4f50122dc256b1b6996a4703fecea821"
     },
-    "multcompView": {
-      "Package": "multcompView",
-      "Version": "0.1-10",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Requirements": [
-        "grid"
-      ],
-      "Hash": "bd174e328b679e9a1ce589422002c72b"
-    },
     "multideconv": {
       "Package": "multideconv",
       "Version": "0.2.0",
@@ -4581,8 +4318,8 @@
       "RemoteHost": "api.github.com",
       "RemoteUsername": "VeraPancaldiLab",
       "RemoteRepo": "pipeML",
-      "RemoteRef": "52f65830c97d5afa7e00f2f17bc0d76e257e5e74",
-      "RemoteSha": "52f65830c97d5afa7e00f2f17bc0d76e257e5e74",
+      "RemoteRef": "7f41fe2733a1258ed9c0bd15dc7cf2d628a80ed5",
+      "RemoteSha": "7f41fe2733a1258ed9c0bd15dc7cf2d628a80ed5",
       "Remotes": "VeraPancaldiLab/multideconv, bgreenwell/fastshap@v0.3.0",
       "Requirements": [
         "R",
@@ -4609,7 +4346,7 @@
         "workflows",
         "yardstick"
       ],
-      "Hash": "a68c5ab0111edbe98645f5c95e5d3b14"
+      "Hash": "8d7ff75a8b4474d2c77910686db5b87e"
     },
     "pkgbuild": {
       "Package": "pkgbuild",
@@ -5560,19 +5297,6 @@
       ],
       "Hash": "d316e4abb854dd1677f7bd3ad08bc4e8"
     },
-    "scatterplot3d": {
-      "Package": "scatterplot3d",
-      "Version": "0.3-44",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Requirements": [
-        "R",
-        "grDevices",
-        "graphics",
-        "stats"
-      ],
-      "Hash": "10ee4b91ec812690bd55d9bf51edccee"
-    },
     "scran": {
       "Package": "scran",
       "Version": "1.30.2",
@@ -5677,13 +5401,6 @@
       ],
       "Hash": "8798f23058ead1d2ffd1223dfc0c8906"
     },
-    "shades": {
-      "Package": "shades",
-      "Version": "1.5.0",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Hash": "b031777cd0233f97361195abb3421f53"
-    },
     "shape": {
       "Package": "shape",
       "Version": "1.4.6.1",
@@ -5696,26 +5413,6 @@
         "stats"
       ],
       "Hash": "5c47e84dc0a3ca761ae1d307889e796d"
-    },
-    "shapviz": {
-      "Package": "shapviz",
-      "Version": "0.10.4",
-      "Source": "Repository",
-      "Repository": "P3M",
-      "Requirements": [
-        "R",
-        "ggfittext",
-        "gggenes",
-        "ggplot2",
-        "ggrepel",
-        "grid",
-        "patchwork",
-        "rlang",
-        "stats",
-        "utils",
-        "xgboost"
-      ],
-      "Hash": "be495cf57388e7b68fbc5f061b393f1a"
     },
     "shiny": {
       "Package": "shiny",
@@ -6301,7 +5998,7 @@
       "Package": "tinytex",
       "Version": "0.57",
       "Source": "Repository",
-      "Repository": "RSPM",
+      "Repository": "CRAN",
       "Requirements": [
         "xfun"
       ],

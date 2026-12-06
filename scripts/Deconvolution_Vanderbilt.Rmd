@@ -16,6 +16,9 @@ library(dplyr)
 library(DeconRNASeq)
 library(ggplot2)
 set.seed(123) #For reproducibility
+res_dir = "Results/Benchmark_pseudobulk_Vanderbilt" # figures of this analysis
+dir.create(res_dir, recursive = TRUE, showWarnings = FALSE)
+run_start = Sys.time() # figures written by package functions to Results/ are moved to res_dir at the end
 ```
 
 Slow steps (pseudobulk, deconvolution, ground truth) are cached in output/: delete a file to recompute it.
@@ -30,10 +33,13 @@ groundtruth_file <- "output/Vanderbilt/Cells_groundtruth_Vanderbilt.csv"
 
 Load input
 ```{r}
-if (!all(file.exists(c(deconv_file, groundtruth_file)))) {
+if (!all(file.exists(c(pseudobulk_file, groundtruth_file)))) { # raw object only needed for the pseudobulk and the ground truth
   single.cell.data = LoadH5Seurat(sc_file, assays = "RNA")
   single.cell.data@meta.data$sample = paste0("Sample_", single.cell.data@meta.data$sample)
-  load(metacells_file) # metacells, cell_type_hvg
+}
+secondgen_file = "output/Vanderbilt/Deconvolution_secondgen_Vanderbilt.csv" # second-generation methods (slow): computed once, then reused
+if (!file.exists(deconv_file) && !file.exists(secondgen_file)) {
+  load(metacells_file) # metacells: only needed as reference of the second-generation methods
 }
 ```
 
@@ -69,29 +75,52 @@ if (!file.exists(deconv_file)) { # only needed to compute the deconvolution
 }
 ```
 
-Create signatures from metacells (DWLS, CIBERSORTx, MOMF and BSeqsc, the default methods)
+Deconvolution: first generation methods with all the multideconv signatures + the DWLS, MOMF and BSeq-SC signatures created
+from these data for the first version of the paper (Results/custom_signatures in git commit e5594e0), kept in
+output/signatures and reused (no signatures are created here: it needs > 15 GB of memory; the CIBERSORTx signature built
+from this scRNAseq is already included in multideconv) + second generation methods with the metacells as reference
 ```{r}
 if (!file.exists(deconv_file)) {
-  signatures = create_sc_signatures(metacells@assays$RNA@counts, metacells@meta.data,
-                                    "annotated_ct", "sample",
-                                    credentials.mail = Sys.getenv("CBSX_EMAIL"),
-                                    credentials.token = Sys.getenv("CBSX_TOKEN"),
-                                    bulk_rna = bulk_data,
-                                    name_signature = "Vanderbilt")
-}
-```
-
-Deconvolution: first generation methods with all signatures (including the new Vanderbilt ones) + second generation methods with the metacells as reference
-```{r}
-if (!file.exists(deconv_file)) {
-  deconv = compute.deconvolution(bulk_data, normalized = F,
-                                 credentials.mail = Sys.getenv("CBSX_EMAIL"),
-                                 credentials.token = Sys.getenv("CBSX_TOKEN"),
-                                 file_name = "Pseudobulk", create_signature = F, sc_matrix = metacells@assays$RNA@counts, sc_metadata = metacells@meta.data, sc_deconv = T,
-                                 cell_label = "annotated_ct", sample_label = "sample", workers = 2)
-  file.rename("Results/Deconvolution_Pseudobulk.csv", deconv_file)
+  # First-generation methods with all signatures (package + the Vanderbilt DWLS/MOMF/BSeq-SC signatures). compute.deconvolution()
+  # reads every signature in Results/custom_signatures/: the Vanderbilt ones are copied there for this run only.
+  sig_files = list.files("output/signatures", pattern = "-Vanderbilt-scRNAseq\\.txt$", full.names = TRUE)
+  dir.create("Results/custom_signatures", showWarnings = FALSE)
+  file.copy(sig_files, "Results/custom_signatures")
+  deconv_first = compute.deconvolution(bulk_data, normalized = F,
+                                       credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                       credentials.token = Sys.getenv("CBSX_TOKEN"),
+                                       create_signature = F, sc_deconv = F, return = F, workers = 2)
+  # Second-generation methods with the metacells as reference
+  if (!file.exists(secondgen_file)) {
+    deconv_sc = multideconv:::compute_sc_deconvolution_methods(bulk_data, normalized = F, sc_object = metacells@assays$RNA@counts,
+                                                               sc_metadata = metacells@meta.data, cell_annotations = "annotated_ct",
+                                                               samples_ids = "sample", name_object = "Vanderbilt", n_cores = 2)
+    write.csv(deconv_sc, secondgen_file)
+  }
+  deconv_sc = read.csv(secondgen_file, row.names = 1, check.names = FALSE)
+  deconv_sc = multideconv:::compute.deconvolution.preprocessing(deconv_sc) # cell type names of the current multideconv nomenclature
+  deconv = cbind(deconv_first, deconv_sc[rownames(deconv_first), , drop = FALSE])
+  write.csv(deconv, deconv_file)
+  # Remove the copies so the Vanderbilt signatures are not used for other datasets
+  file.remove(file.path("Results/custom_signatures", basename(sig_files)))
 }
 deconv = read.csv(deconv_file, row.names = 1, check.names = FALSE)
+
+# The BPRNACan, BPRNACanProMet, BPRNACan3DProMet and CCLE-TIL10 signatures of multideconv are in a subfolder (MCPcounter/) of
+# the package signatures that compute.deconvolution() does not read. Their estimates are computed apart, with copies in
+# output/signatures used as custom signatures, and appended to the cached deconvolution (skipped once they are in it).
+if (!any(grepl("_BPRNACan_", colnames(deconv)))) {
+  extra_names = c("BPRNACan", "BPRNACanProMet", "BPRNACan3DProMet", "CCLE-TIL10")
+  extra_sigs = paste0("output/signatures/", extra_names, ".txt")
+  dir.create("Results/custom_signatures", showWarnings = FALSE)
+  file.copy(extra_sigs, "Results/custom_signatures")
+  deconv_extra = compute.deconvolution(read.csv(pseudobulk_file, row.names = 1, check.names = FALSE), methods = c("CBSX", "Epidish", "DeconRNASeq", "DWLS"), signatures_select = extra_names,
+                                       normalized = F, credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                       credentials.token = Sys.getenv("CBSX_TOKEN"), create_signature = F, sc_deconv = F, return = F, workers = 2)
+  file.remove(file.path("Results/custom_signatures", basename(extra_sigs)))
+  deconv = cbind(deconv, deconv_extra[rownames(deconv), , drop = FALSE])
+  write.csv(deconv, deconv_file)
+}
 ```
 
 Benchmarking deconvolution
@@ -103,6 +132,7 @@ if (!file.exists(groundtruth_file)) {
   write.csv(as.data.frame.matrix(prop.table(tab, margin = 1)), groundtruth_file)
 }
 cells_groundtruth = read.csv(groundtruth_file, row.names = 1, check.names = FALSE)
+colnames(cells_groundtruth)[colnames(cells_groundtruth) == "T.cells.regulatory"] = "CD4.regulatory" # multideconv 0.2.0 name of the Treg estimates
 ```
 
 Benchmark
@@ -166,6 +196,13 @@ p_vand <- ggplot(plot_df_vand, aes(x = Truth, y = Estimate, colour = Cell_type))
   guides(colour = guide_legend(nrow = 2, override.aes = list(size = 2.5)))
 
 p_vand
-ggsave("Results/Scatter_grid_Signature_validation_Vanderbilt.pdf", p_vand,
+ggsave(file.path(res_dir, "Scatter_grid_Signature_validation_Vanderbilt.pdf"), p_vand,
        width = 2.8 * ncol_vand, height = 2.6 * n_rows_vand + 1, limitsize = FALSE)
+```
+
+Figures written to Results/ by package functions during this run are moved to the folder of this analysis.
+```{r move-figures}
+written = list.files("Results", pattern = "\\.pdf$", full.names = TRUE)
+written = written[file.mtime(written) >= run_start]
+file.rename(written, file.path(res_dir, basename(written)))
 ```

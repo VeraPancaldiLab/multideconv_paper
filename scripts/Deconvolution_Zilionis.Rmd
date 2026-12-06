@@ -11,7 +11,11 @@ knitr::opts_knit$set(root.dir = here::here())
 library(multideconv)
 library(Seurat)
 library(dplyr)
+library(ggplot2)
 set.seed(123) #For reproducibility
+res_dir = "Results/Benchmark_pseudobulk_Zilionis" # figures of this analysis
+dir.create(res_dir, recursive = TRUE, showWarnings = FALSE)
+run_start = Sys.time() # figures written by package functions to Results/ are moved to res_dir at the end
 ```
 
 Slow steps (pseudobulk, deconvolution, ground truth) are cached in output/: delete a file to recompute it.
@@ -26,11 +30,12 @@ groundtruth_file <- "output/Zilionis/Cells_groundtruth_Zilionis.csv"
 
 Load input
 ```{r}
-if (!all(file.exists(c(deconv_file, groundtruth_file)))) {
-  load(sc_file) # seurat_object
+secondgen_file = "output/Zilionis/Deconvolution_secondgen_Zilionis.csv" # second-generation methods (slow): computed once, then reused
+if (!file.exists(groundtruth_file) || (!file.exists(deconv_file) && !file.exists(pseudobulk_file))) {
+  load(sc_file) # seurat_object: only needed for the pseudobulk and the ground truth
 }
-if (!file.exists(deconv_file)) {
-  load(metacells_file) # metacells
+if (!file.exists(deconv_file) && !file.exists(secondgen_file)) {
+  load(metacells_file) # metacells: only needed as reference of the second-generation methods
 }
 ```
 
@@ -71,25 +76,52 @@ if (!file.exists(deconv_file)) { # only needed to compute the deconvolution
 }
 ```
 
-Create signatures from metacells (DWLS, CIBERSORTx, MOMF and BSeqsc, the default methods)
+Deconvolution: first generation methods with all the multideconv signatures + the DWLS, MOMF and BSeq-SC signatures created
+from these data for the first version of the paper (LungPredict_DC_paper/input/signatures, 2025-05-24), kept in
+output/signatures and reused (no signatures are created here; the CIBERSORTx signature built from this
+scRNAseq is already included in multideconv) + second generation methods with the metacells as reference
 ```{r}
 if (!file.exists(deconv_file)) {
-  signatures = create_sc_signatures(metacells@assays$RNA@counts, metacells@meta.data, "Most.likely.LM22.cell.type", "Patient",
-                                    credentials.mail = Sys.getenv("CBSX_EMAIL"),
-                                    credentials.token = Sys.getenv("CBSX_TOKEN"), bulk_rna = bulk_data,
-                                    name_signature = "Zilionis")
-}
-```
-
-Deconvolution: first generation methods with all signatures (including the new Zilionis ones) + second generation methods with the metacells as reference
-```{r}
-if (!file.exists(deconv_file)) {
-  deconv = compute.deconvolution(bulk_data, normalized = F, credentials.mail = Sys.getenv("CBSX_EMAIL"), credentials.token = Sys.getenv("CBSX_TOKEN"),
-                                 file_name = "Pseudobulk_Zilionis", create_signature = F, sc_matrix = metacells@assays$RNA@counts, sc_metadata = metacells@meta.data, sc_deconv = T,
-                                 cell_label = "Most.likely.LM22.cell.type", sample_label = "Patient", name_sc_signature = "Zilionis", workers = 6)
-  file.rename("Results/Deconvolution_Pseudobulk_Zilionis.csv", deconv_file)
+  # First-generation methods with all signatures (package + the Zilionis DWLS/MOMF/BSeq-SC signatures). compute.deconvolution()
+  # reads every signature in Results/custom_signatures/: the Zilionis ones are copied there for this run only.
+  sig_files = list.files("output/signatures", pattern = "-Zilionis-scRNAseq\\.txt$", full.names = TRUE)
+  dir.create("Results/custom_signatures", showWarnings = FALSE)
+  file.copy(sig_files, "Results/custom_signatures")
+  deconv_first = compute.deconvolution(bulk_data, normalized = F,
+                                       credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                       credentials.token = Sys.getenv("CBSX_TOKEN"),
+                                       create_signature = F, sc_deconv = F, return = F, workers = 2)
+  # Second-generation methods with the metacells as reference
+  if (!file.exists(secondgen_file)) {
+    deconv_sc = multideconv:::compute_sc_deconvolution_methods(bulk_data, normalized = F, sc_object = metacells@assays$RNA@counts,
+                                                               sc_metadata = metacells@meta.data, cell_annotations = "Most.likely.LM22.cell.type",
+                                                               samples_ids = "Patient", name_object = "Zilionis", n_cores = 2)
+    write.csv(deconv_sc, secondgen_file)
+  }
+  deconv_sc = read.csv(secondgen_file, row.names = 1, check.names = FALSE)
+  deconv_sc = multideconv:::compute.deconvolution.preprocessing(deconv_sc) # cell type names of the current multideconv nomenclature
+  deconv = cbind(deconv_first, deconv_sc[rownames(deconv_first), , drop = FALSE])
+  write.csv(deconv, deconv_file)
+  # Remove the copies so the Zilionis signatures are not used for other datasets
+  file.remove(file.path("Results/custom_signatures", basename(sig_files)))
 }
 deconv = read.csv(deconv_file, row.names = 1, check.names = FALSE)
+
+# The BPRNACan, BPRNACanProMet, BPRNACan3DProMet and CCLE-TIL10 signatures of multideconv are in a subfolder (MCPcounter/) of
+# the package signatures that compute.deconvolution() does not read. Their estimates are computed apart, with copies in
+# output/signatures used as custom signatures, and appended to the cached deconvolution (skipped once they are in it).
+if (!any(grepl("_BPRNACan_", colnames(deconv)))) {
+  extra_names = c("BPRNACan", "BPRNACanProMet", "BPRNACan3DProMet", "CCLE-TIL10")
+  extra_sigs = paste0("output/signatures/", extra_names, ".txt")
+  dir.create("Results/custom_signatures", showWarnings = FALSE)
+  file.copy(extra_sigs, "Results/custom_signatures")
+  deconv_extra = compute.deconvolution(read.csv(pseudobulk_file, row.names = 1, check.names = FALSE), methods = c("CBSX", "Epidish", "DeconRNASeq", "DWLS"), signatures_select = extra_names,
+                                       normalized = F, credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                       credentials.token = Sys.getenv("CBSX_TOKEN"), create_signature = F, sc_deconv = F, return = F, workers = 2)
+  file.remove(file.path("Results/custom_signatures", basename(extra_sigs)))
+  deconv = cbind(deconv, deconv_extra[rownames(deconv), , drop = FALSE])
+  write.csv(deconv, deconv_file)
+}
 ```
 
 Benchmarking deconvolution
@@ -112,4 +144,68 @@ deconv = deconv[, !grepl("Quantiseq_uncharacterized_cell", colnames(deconv))]
 colnames(deconv) = sub("_T\\.cells\\.(non\\.)?regulatory$", "_CD4.\\1regulatory", colnames(deconv)) # older multideconv names
 corr_matrix = compute.benchmark(deconv, cells_groundtruth, cells_extra = "Tcells",
                                 corr_type = "spearman", scatter = F, pval = 0.05, file_name = "Signature_validation_Zilionis", plot = T, height = 12, width = 12)
+```
+
+Scatter plots of every method-signature combination vs the true proportions (one panel per combination, ordered as in the heatmap)
+```{r scatter-grid-zilionis}
+samples   <- rownames(cells_groundtruth)
+corr_ct   <- as.data.frame(corr_matrix)
+combo_ord <- names(sort(unlist(corr_ct["average", ]), decreasing = TRUE)) # same order as the benchmark heatmap
+
+plot_df_zil <- do.call(rbind, lapply(colnames(cells_groundtruth), function(ct) {
+  cols <- colnames(deconv)[endsWith(colnames(deconv), paste0("_", ct))]
+  do.call(rbind, lapply(cols, function(col) data.frame(
+    Combination = sub(paste0("_", ct), "", col, fixed = TRUE),
+    Cell_type   = ct,
+    Estimate    = deconv[samples, col],
+    Truth       = cells_groundtruth[samples, ct])))
+}))
+plot_df_zil <- plot_df_zil[plot_df_zil$Combination %in% combo_ord, ]
+plot_df_zil$Combination <- factor(plot_df_zil$Combination, levels = combo_ord)
+plot_df_zil$Cell_type   <- factor(plot_df_zil$Cell_type, levels = colnames(cells_groundtruth))
+
+# Spearman r and p-value per cell type in each panel, one line per cell type in its colour
+stats_zil <- plot_df_zil %>%
+  group_by(Combination, Cell_type) %>%
+  summarise(
+    r = suppressWarnings(cor(Estimate, Truth, method = "spearman")),
+    p = tryCatch(suppressWarnings(cor.test(Estimate, Truth, method = "spearman", exact = FALSE)$p.value),
+                 error = function(e) NA),
+    .groups = "drop") %>%
+  group_by(Combination) %>%
+  mutate(line  = row_number(),
+         label = sprintf("r = %.2f, p = %.2g", r, p)) %>%
+  ungroup()
+
+ncol_zil   <- 6
+n_rows_zil <- ceiling(nlevels(plot_df_zil$Combination) / ncol_zil)
+ct_colours  <- setNames(c(RColorBrewer::brewer.pal(8, "Dark2"), RColorBrewer::brewer.pal(9, "Set1")[c(1:5, 7)])[seq_len(ncol(cells_groundtruth))], # Set1 without its pale yellow
+                        colnames(cells_groundtruth))
+
+p_zil <- ggplot(plot_df_zil, aes(x = Truth, y = Estimate, colour = Cell_type)) +
+  geom_point(size = 1.2, alpha = 0.85) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.4) + # one line per cell type
+  geom_text(data = stats_zil, aes(label = label, colour = Cell_type, vjust = 1.3 * line),
+            x = -Inf, y = Inf, hjust = -0.05, size = 1.8, inherit.aes = FALSE, show.legend = FALSE) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 1.6))) + # room for up to 14 label lines above the points
+  facet_wrap(~ Combination, scales = "free", ncol = ncol_zil) +
+  scale_colour_manual(values = ct_colours, name = NULL) +
+  labs(title = "Signature validation (Zilionis pseudobulk) - Spearman",
+       x = "True cell proportions (scRNAseq annotation)", y = "Estimated cell proportions") +
+  theme_classic(base_size = 9) +
+  theme(strip.background = element_blank(),
+        strip.text = element_text(face = "bold", size = 7),
+        legend.position = "bottom") +
+  guides(colour = guide_legend(nrow = 2, override.aes = list(size = 2.5)))
+
+p_zil
+ggsave(file.path(res_dir, "Scatter_grid_Signature_validation_Zilionis.pdf"), p_zil,
+       width = 2.8 * ncol_zil, height = 2.6 * n_rows_zil + 1, limitsize = FALSE)
+```
+
+Figures written to Results/ by package functions during this run are moved to the folder of this analysis.
+```{r move-figures}
+written = list.files("Results", pattern = "\\.pdf$", full.names = TRUE)
+written = written[file.mtime(written) >= run_start]
+file.rename(written, file.path(res_dir, basename(written)))
 ```

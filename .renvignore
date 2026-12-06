@@ -1,0 +1,6 @@
+# Data and results folders: no R code of the analysis (faster renv dependency scan)
+input/
+output/
+Results/
+Supplementary_tables/
+figures/

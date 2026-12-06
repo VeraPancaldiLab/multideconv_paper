@@ -1,0 +1,164 @@
+---
+title: "Association of deconvolution estimates with immunotherapy response (Mariathasan, bladder cancer)"
+author: "Marcelo Hurtado"
+date: "2026-12-02"
+output: html_document
+---
+
+Do different method-signature combinations estimating the same cell type lead to the same conclusion about the
+association with response to immunotherapy? Each estimate is tested for a difference between responders (CR/PR) and
+non-responders (SD/PD) in the bladder cancer cohort of Mariathasan et al. (2018) treated with atezolizumab.
+
+```{r setup, include=FALSE}
+here::i_am("scripts/Response_association_Mariathasan.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
+library(multideconv)
+library(dplyr)
+library(ggplot2)
+set.seed(123)
+res_dir = "Results/Response_association_Mariathasan" # figures of this analysis
+dir.create(res_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+## Input
+
+Deconvolution of the raw counts (TPM-normalized by multideconv) from Subgroups_analysis.Rmd and clinical data.
+```{r load}
+deconv = read.csv("output/Mariathasan/Deconvolution_Mariathasan.csv", row.names = 1, check.names = FALSE)
+clinical = read.csv("input/Mariathasan/ClinicalData_Mariathasan.csv", row.names = 1, check.names = FALSE)
+
+samples = intersect(rownames(deconv), rownames(clinical)[!is.na(clinical$binaryResponse)])
+deconv = deconv[samples, !grepl("uncharacterized", colnames(deconv))]
+response = factor(clinical[samples, "binaryResponse"], levels = c("SD/PD", "CR/PR"))
+table(response)
+```
+
+## Broad cell types
+
+Same processing as Heterogeneity_TCGA_LUAD.Rmd: subtypes summed into broad cell types within each method-signature
+combination with multideconv, then the multideconv unsupervised filters (>= 90% zeros, coefficient of variation < 0.1).
+```{r aggregate}
+cell_groups = list(
+  B.cells           = c("B.naive.cells", "B.memory.cells"),
+  NK.cells          = c("NK.activated", "NK.resting"),
+  Macrophages.cells = c("Macrophages.M0", "Macrophages.M1", "Macrophages.M2"),
+  Dendritic.cells   = c("Dendritic.activated.cells", "Dendritic.resting.cells"),
+  Mast.cells        = c("Mast.activated.cells", "Mast.resting.cells"),
+  CD4.cells         = c("CD4.naive", "CD4.memory.resting", "CD4.memory.activated", "T.cells.helper",
+                        "CD4.regulatory", "CD4.non.regulatory")
+)
+deconv = aggregate_cell_groups(deconv, cell_groups = cell_groups, verbose = FALSE)
+deconv = aggregate_cell_groups(deconv, cell_groups = list(Fibroblasts = "CAF"), min_types = 1, verbose = FALSE)
+
+broad_cell_types = c("B.cells", "CD4.cells", "CD4.regulatory", "CD8.cells", "NK.cells", "Plasma", "Macrophages.cells",
+                     "Monocytes", "Dendritic.cells", "Neutrophils", "Mast.cells", "Endothelial", "Fibroblasts", "Cancer")
+
+deconv = deconv[, colSums(deconv == 0) < round(0.9 * nrow(deconv)), drop = FALSE]
+deconv = multideconv:::remove_low_variance(deconv, cv_thr = 0.1)[[1]]
+
+# One row per estimate: Method_Signature_CellType
+features = list()
+for (ct in broad_cell_types) {
+  cols = colnames(deconv)[endsWith(colnames(deconv), paste0("_", ct))]
+  method = sub("_.*", "", cols)                         # text before the first "_"
+  signature = sub(paste0("_", ct, "$"), "", cols) # remove the cell type at the end
+  signature = sub("^[^_]+_", "", signature)       # remove the method at the start (text up to the first "_")
+  features[[ct]] = data.frame(feature = cols, Cell_type = rep(ct, length(cols)), Method = method, Signature = signature)
+}
+features = do.call(rbind, features)
+features$Combination = paste(features$Method, features$Signature, sep = "_")
+table(features$Cell_type)
+```
+
+## Association with response
+
+Wilcoxon rank-sum test between responders and non-responders for every estimate. Effect size: AUC, the probability
+that a responder has a higher estimate than a non-responder (AUC > 0.5: higher in responders; AUC < 0.5: higher in
+non-responders). P-values corrected with Benjamini-Hochberg across all the estimates.
+```{r association}
+assoc = list()
+for (f in features$feature) {
+  x = deconv[response == "CR/PR", f]
+  y = deconv[response == "SD/PD", f]
+  w = suppressWarnings(wilcox.test(x, y, exact = FALSE))
+  auc = unname(w$statistic) / (length(x) * length(y)) # Wilcoxon statistic scaled to an AUC
+  assoc[[f]] = data.frame(feature = f, AUC = auc, p_value = w$p.value)
+}
+assoc = do.call(rbind, assoc) %>%
+  mutate(FDR = p.adjust(p_value, method = "BH")) %>%
+  left_join(features, by = "feature") %>%
+  mutate(Association = case_when(p_value < 0.05 & AUC > 0.5 ~ "Higher in responders (p < 0.05)",
+                                 p_value < 0.05 & AUC < 0.5 ~ "Higher in non-responders (p < 0.05)",
+                                 TRUE ~ "Not significant"))
+write.csv(assoc, "output/Mariathasan/Response_association_per_feature.csv", row.names = FALSE)
+
+summary_assoc = assoc %>% group_by(Cell_type) %>%
+  summarise(n_estimates = n(),
+            n_higher_responders = sum(Association == "Higher in responders (p < 0.05)"),
+            n_higher_non_responders = sum(Association == "Higher in non-responders (p < 0.05)"),
+            n_not_significant = sum(Association == "Not significant"),
+            n_FDR_0.05 = sum(FDR < 0.05),
+            min_AUC = round(min(AUC), 2), max_AUC = round(max(AUC), 2), .groups = "drop") %>%
+  arrange(desc(n_higher_responders + n_higher_non_responders))
+write.csv(summary_assoc, "output/Mariathasan/Response_association_summary.csv", row.names = FALSE)
+summary_assoc
+```
+
+```{r plot-auc, fig.width=23.5, fig.height=19}
+assoc_colours = c("Higher in responders (p < 0.05)" = "#D7191C", "Higher in non-responders (p < 0.05)" = "#1F5FD1",
+                  "Not significant" = "grey55")
+# Labels "Method / signature": CBSX scRNAseq signatures named by their dataset (CBSX.HNSCC.scRNAseq -> HNSCC)
+signature_label = sub("^CBSX\\.", "", assoc$Signature)
+signature_label = sub("\\.scRNAseq$", "", signature_label)
+signature_label = gsub(".", " ", signature_label, fixed = TRUE)
+plot_df = assoc
+plot_df$label = paste(plot_df$Method, signature_label, sep = " / ")
+plot_df$Cell_type = gsub(".", " ", plot_df$Cell_type, fixed = TRUE)
+plot_df$Association = factor(plot_df$Association, levels = names(assoc_colours))
+
+# One plot per cell type, estimates ordered by AUC
+x_limits = range(plot_df$AUC, 0.5) + c(-0.03, 0.03)
+panel_auc = function(ct) {
+  d = plot_df %>% filter(Cell_type == ct) %>% arrange(AUC)
+  d$label = factor(d$label, levels = d$label)
+  ggplot(d, aes(x = AUC, y = label, colour = Association)) +
+    geom_vline(xintercept = 0.5, linetype = "dashed", colour = "grey40") +
+    geom_segment(aes(x = 0.5, xend = AUC, yend = label), linewidth = 0.9) +
+    geom_point(size = 2.8) +
+    scale_x_continuous(limits = x_limits, breaks = c(0.3, 0.5, 0.7)) +
+    scale_colour_manual(values = assoc_colours, name = NULL, drop = FALSE) +
+    labs(x = NULL, y = NULL, title = ct) +
+    theme_classic(base_size = 12) +
+    theme(axis.text.y = element_text(size = 10.5, colour = "black"), axis.text.x = element_text(size = 11, colour = "black"),
+          plot.title = element_text(face = "bold", size = 15, hjust = 0.5, margin = margin(b = 2)),
+          plot.margin = margin(4, 8, 6, 4), legend.position = "none")
+}
+
+# Cell types in 4 columns with similar numbers of estimates; each panel is as tall as its number of estimates
+columns = list(c("B cells", "Cancer", "Dendritic cells", "Plasma"),
+               c("CD4 cells", "Endothelial", "Neutrophils"),
+               c("Macrophages cells", "Mast cells", "NK cells"),
+               c("CD4 regulatory", "CD8 cells", "Fibroblasts", "Monocytes"))
+n_estimates = table(plot_df$Cell_type)
+column_plots = list()
+for (i in seq_along(columns)) {
+  cts = columns[[i]]
+  column_plots[[i]] = patchwork::wrap_plots(lapply(cts, panel_auc), ncol = 1,
+                                            heights = as.numeric(n_estimates[cts]) + 3) # + 3: title and x axis
+}
+
+# Legend: taken from a plot of the whole data and placed above the 4 columns
+legend_plot = ggplot(plot_df, aes(x = AUC, y = label, colour = Association)) +
+  geom_point(size = 4) +
+  scale_colour_manual(values = assoc_colours, name = NULL, drop = FALSE) +
+  theme(legend.position = "top", legend.text = element_text(size = 14))
+legend = patchwork::wrap_elements(cowplot::get_legend(legend_plot))
+
+p_auc = patchwork::wrap_plots(legend, patchwork::wrap_plots(column_plots, nrow = 1), ncol = 1, heights = c(0.03, 1)) +
+  patchwork::plot_annotation(
+    title = "Association of each method-signature estimate with response to immunotherapy (Mariathasan, bladder cancer)",
+    subtitle = "AUC (responders vs non-responders) > 0.5: higher in responders (CR/PR); AUC < 0.5: higher in non-responders (SD/PD); Wilcoxon test",
+    theme = theme(plot.title = element_text(face = "bold", size = 18), plot.subtitle = element_text(size = 14)))
+p_auc
+ggsave(file.path(res_dir, "Response_association_per_combination_Mariathasan.pdf"), p_auc, width = 23.5, height = 19)
+```

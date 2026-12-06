@@ -1,0 +1,15 @@
+"Cell_type","n_estimates","n_higher_responders","n_higher_non_responders","n_not_significant","n_FDR_0.05","min_AUC","max_AUC"
+"CD8.cells",30,15,0,15,7,0.43,0.7
+"B.cells",41,11,0,30,0,0.41,0.67
+"Macrophages.cells",35,6,0,29,4,0.39,0.71
+"Mast.cells",13,0,5,8,2,0.27,0.59
+"CD4.cells",40,3,1,36,1,0.3,0.63
+"CD4.regulatory",14,3,1,10,2,0.43,0.7
+"NK.cells",29,3,1,25,0,0.32,0.66
+"Fibroblasts",12,0,3,9,0,0.34,0.56
+"Cancer",22,0,2,20,0,0.37,0.59
+"Neutrophils",26,0,2,24,0,0.36,0.54
+"Endothelial",12,0,1,11,0,0.32,0.45
+"Monocytes",32,1,0,31,0,0.39,0.63
+"Dendritic.cells",14,0,0,14,0,0.42,0.61
+"Plasma",10,0,0,10,0,0.42,0.52

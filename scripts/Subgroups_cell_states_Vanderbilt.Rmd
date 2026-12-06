@@ -1,0 +1,608 @@
+---
+title: "Do multideconv features of the same cell type follow different cell states? (Vanderbilt scRNAseq)"
+author: "Marcelo Hurtado"
+date: "2026-12-02"
+output: html_document
+---
+
+Do the features that multideconv returns for one cell type correspond to different cell states? The features of a cell
+type are all its estimates after subgrouping: the subgroups and the method-signature estimates that joined no subgroup
+(isolated features). The Vanderbilt lung
+adenocarcinoma dataset (Senosain et al., 2023) has single-cell data of the same 15 patients as the pseudobulk, so the
+cell states can be observed directly. CD4 T cells, CD8 T cells, B cells, NK cells and cancer cells are analysed. Each feature-subcluster pair is compared in two independent ways:
+
+1. Abundance (partial link): does the feature follow the subcluster across patients beyond the total abundance of the
+   cell type? Partial Spearman correlation between the feature estimate and the proportion of the subcluster among all
+   the cells of each patient (15 patients), controlling for the true proportion of the cell type. All the features of a
+   cell type follow its total abundance, so without this control every feature links to every subcluster that is more
+   frequent in patients rich in that cell type.
+2. Biology (pathway similarity): does the feature share the pathways of the subcluster? Spearman correlation, across
+   the PROGENy pathways, between the pathway profile of the feature (also controlled for the total abundance of the
+   cell type) and that of the subcluster. Both profiles describe
+   cells of the same cell type: the feature profile is computed on a pseudobulk made only of the cells of that cell
+   type, the subcluster profile on the single cells of the subcluster.
+
+A subcluster high in both corresponds to the feature in abundance and biologically.
+
+To keep memory low, the single-cell object is never loaded entirely: only the cells of one cell type are read at a
+time from the h5seurat file. Slow steps are cached in output/Vanderbilt/Cell_states: delete a file to recompute it.
+
+```{r setup, include=FALSE}
+here::i_am("scripts/Subgroups_cell_states_Vanderbilt.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
+library(multideconv)
+library(Seurat)
+library(decoupleR)
+library(Matrix)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(grid)
+set.seed(123)
+out_dir = "output/Vanderbilt/Cell_states"
+res_dir = "Results/Cell_states_Vanderbilt"
+# Significance threshold for the heatmap labels and the selection of pairs. With 15 patients the tests have little power;
+# a pair is only selected when it passes in both heatmaps (abundance and pathways) with the same direction. The number
+# of pairs selected by chance with this threshold is estimated by permutation (section 9).
+p_cut = 0.1
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(res_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+## 1. multideconv subgroups of the pseudobulk
+
+Same subgroups as in Benchmark_Vanderbilt.Rmd: signatures and references built from this scRNAseq are removed.
+```{r subgroups}
+deconv = read.csv("output/Vanderbilt/Deconvolution_Pseudobulk.csv", row.names = 1, check.names = FALSE)
+deconv = deconv[, !grepl("Vanderbilt", colnames(deconv))]
+colnames(deconv) = sub("_T\\.cells\\.(non\\.)?regulatory$", "_CD4.\\1regulatory", colnames(deconv)) # multideconv 0.2.0 names
+subgroups = compute.deconvolution.analysis(deconv, corr = 0.7, corr_type = "spearman",
+                                           cells_extra = c("Mural.cells", "Myeloid.cells", "T.cells.proliferative", "Plasma"))
+sub_mat = subgroups[["Deconvolution matrix"]]
+composition = subgroups[["Deconvolution subgroups composition"]]
+samples = rownames(sub_mat)
+
+# Cell types analysed: multideconv name -> label used in the plots
+cell_types = c(CD4.cells = "CD4 T cells", CD8.cells = "CD8 T cells", B.cells = "B cells", NK.cells = "NK cells",
+               Cancer = "Cancer cells")
+# Annotations of the scRNAseq taken for each cell type. The CD4 signatures describe all CD4 T cells, while the scRNAseq
+# annotates T helper and regulatory T cells apart from the other CD4+ T cells: the three are reclustered together.
+sc_annotations = list(CD4.cells = c("CD4+ T cells", "T helper cells", "T reg. cells"),
+                      CD8.cells = "CD8+ T cells", B.cells = "B cells", NK.cells = "NK cells",
+                      Cancer = "Epithelial/Cancer")
+# Features of each cell type compared with the subclusters: its subgroups (by number) and the method-signature estimates
+# that joined no subgroup (isolated features, named Method_Signature_CellType)
+features = lapply(setNames(names(cell_types), names(cell_types)), function(ct) {
+  sg = names(composition[[ct]])
+  c(sg[order(as.integer(sub("^.*_Subgroup\\.", "", sg)))], colnames(sub_mat)[endsWith(colnames(sub_mat), paste0("_", ct))])
+})
+# Plot label of a feature: "Subgroup N", or "Method Signature" for an isolated feature
+feature_label = function(f) ifelse(grepl("_Subgroup\\.", f), sub("^.*_Subgroup\\.", "Subgroup ", f),
+                                   gsub("_", " ", sub("\\.scRNAseq", "", sub("_[^_]+$", "", f))))
+sapply(features, function(f) c(subgroups = sum(grepl("_Subgroup\\.", f)), isolated = sum(!grepl("_Subgroup\\.", f))))
+# Cell types compared with the subclusters: those with at least one feature
+compared = names(cell_types)[lengths(features) > 0]
+compared
+
+# Subgroup composition, to interpret the subgroups
+subgroup_members = do.call(rbind, lapply(names(cell_types)[lengths(composition[names(cell_types)]) > 0], function(ct) {
+  data.frame(Cell_type = ct, Subgroup = names(composition[[ct]]),
+             Members = sapply(composition[[ct]], function(m) paste(sub(paste0("_", ct, "$"), "", m), collapse = ", ")))
+}))
+write.csv(subgroup_members, file.path(out_dir, "Subgroup_members.csv"), row.names = FALSE)
+```
+
+## 2. Single-cell data
+
+The values stored in the file are log1p(counts per 10,000); raw counts are recovered with the total counts of each cell.
+```{r sc-data}
+sc_file = "input/Vanderbilt_scRNA/scRNAseq_processed_Vanderbilt.h5seurat"
+h5 = hdf5r::H5File$new(sc_file, mode = "r")
+meta_col = function(n) {
+  x = h5[[paste0("meta.data/", n)]]
+  if (inherits(x, "H5Group")) x[["levels"]][][x[["values"]][]] else x[]
+}
+meta = data.frame(cell = h5[["cell.names"]][], sample = paste0("Sample_", meta_col("sample")),
+                  annotated_ct = meta_col("annotated_ct"), total_counts = meta_col("total_counts"))
+genes  = h5[["assays/RNA/features"]][]
+indptr = h5[["assays/RNA/counts/indptr"]][]
+table(meta$annotated_ct)[unlist(sc_annotations)]
+
+# Stored log1p(CP10k) values (genes x cells) of the selected cells and genes, read by blocks of columns
+read_lognorm = function(cells_idx, genes_keep = genes, block = 2000) {
+  cells_idx = sort(cells_idx)
+  mats = lapply(split(cells_idx, (cells_idx - 1) %/% block), function(idx) {
+    j0 = min(idx); j1 = max(idx); from = indptr[j0] + 1; to = indptr[j1 + 1]
+    m = new("dgCMatrix", i = h5[["assays/RNA/counts/indices"]][from:to], p = as.integer(indptr[j0:(j1 + 1)] - indptr[j0]),
+            x = as.numeric(h5[["assays/RNA/counts/data"]][from:to]), Dim = c(length(genes), j1 - j0 + 1L))
+    m = m[, idx - j0 + 1, drop = FALSE]
+    rownames(m) = genes
+    m[genes_keep, , drop = FALSE]
+  })
+  m = do.call(cbind, mats)
+  colnames(m) = meta$cell[cells_idx]
+  m
+}
+
+# log1p(CP10k) -> raw counts, with the total counts of each cell
+to_counts = function(m) {
+  cell_of_value = rep(seq_len(ncol(m)), diff(m@p))
+  m@x = round(expm1(m@x) * meta$total_counts[match(colnames(m), meta$cell)][cell_of_value] / 1e4)
+  m
+}
+```
+
+## 3. Reclustering of each cell type
+
+CD4 T cells include the cells annotated as T helper and regulatory T cells. Standard Seurat workflow, the same parameters for all the cell types (2,000 variable genes, 30 principal components).
+Without correction, many subclusters came almost entirely from a single patient, so the principal components are
+integrated across patients with Harmony (20 dimensions) before Louvain clustering at resolution 0.5. Subclusters are
+named Cluster 1, Cluster 2, ...
+```{r recluster}
+recluster = function(ct) {
+  cells_file = file.path(out_dir, paste0("Subclusters_", ct, ".csv"))
+  if (file.exists(cells_file)) return(read.csv(cells_file))
+
+  idx = which(meta$annotated_ct %in% sc_annotations[[ct]])
+  counts = to_counts(read_lognorm(idx))
+  seu = CreateSeuratObject(counts, meta.data = data.frame(sample = meta$sample[sort(idx)], row.names = colnames(counts)))
+  rm(counts); invisible(gc())
+  seu = NormalizeData(seu, verbose = FALSE)
+  seu = FindVariableFeatures(seu, nfeatures = 2000, verbose = FALSE)
+  seu = ScaleData(seu, features = VariableFeatures(seu), verbose = FALSE)
+  seu = RunPCA(seu, npcs = 30, verbose = FALSE)
+  set.seed(123)
+  seu = harmony::RunHarmony(seu, group.by.vars = "sample", reduction.use = "pca", dims.use = 1:20, verbose = FALSE) # patient integration
+  seu = FindNeighbors(seu, reduction = "harmony", dims = 1:20, verbose = FALSE)
+  seu = FindClusters(seu, resolution = 0.5, random.seed = 123, verbose = FALSE)
+  seu = RunUMAP(seu, reduction = "harmony", dims = 1:20, seed.use = 123, verbose = FALSE)
+
+  # Subclusters named Cluster 1, Cluster 2, ... (Seurat numbers them from 0)
+  labels = setNames(paste("Cluster", as.integer(levels(seu$seurat_clusters)) + 1), levels(seu$seurat_clusters))
+
+  cells = data.frame(cell = colnames(seu), sample = seu$sample, annotated_ct = meta$annotated_ct[match(colnames(seu), meta$cell)], Subcluster = unname(labels[as.character(seu$seurat_clusters)]),
+                     UMAP_1 = Embeddings(seu, "umap")[, 1], UMAP_2 = Embeddings(seu, "umap")[, 2], Cell_type = ct)
+  write.csv(cells, cells_file, row.names = FALSE)
+  rm(seu); invisible(gc())
+  cells
+}
+
+cells_all = bind_rows(lapply(names(cell_types), recluster))
+
+# CD4: number of cells of each annotation (CD4+, T helper, T reg.) in each subcluster
+cells_all %>% filter(Cell_type == "CD4.cells") %>% count(Subcluster, annotated_ct) %>%
+  pivot_wider(names_from = annotated_ct, values_from = n, values_fill = 0) %>% arrange(as.integer(sub("^Cluster ", "", Subcluster)))
+cluster_order = function(x) unique(x[order(as.integer(sub("^Cluster ", "", x)))])
+
+# Check that the subclusters are shared across patients: share of the largest patient and number of patients
+# contributing at least 5% of the cells of each subcluster
+patient_check = cells_all %>% count(Cell_type, Subcluster, sample) %>%
+  group_by(Cell_type, Subcluster) %>%
+  summarise(cells = sum(n), top_patient_pct = round(100 * max(n) / sum(n)), patients_with_5pct = sum(n / sum(n) >= 0.05),
+            .groups = "drop") %>%
+  arrange(Cell_type, desc(top_patient_pct))
+write.csv(patient_check, file.path(out_dir, "Subclusters_patient_composition.csv"), row.names = FALSE)
+patient_check
+```
+
+```{r plot-umap, fig.width=7.2, fig.height=4.9}
+# One UMAP per cell type; subclusters labelled by their number at the median position of their cells (no legends).
+# 3 panels per row, the incomplete last row centred.
+umap_cell_type = function(ct) {
+  d = cells_all %>% filter(Cell_type == ct)
+  d$Subcluster = factor(sub("^Cluster ", "", d$Subcluster), levels = sub("^Cluster ", "", cluster_order(d$Subcluster)))
+  centres = d %>% group_by(Subcluster) %>% summarise(UMAP_1 = median(UMAP_1), UMAP_2 = median(UMAP_2), .groups = "drop")
+  ggplot(d, aes(UMAP_1, UMAP_2, colour = Subcluster)) +
+    geom_point(size = if (nrow(d) < 2000) 0.45 else 0.05, alpha = if (nrow(d) < 2000) 0.9 else 0.4, shape = 16) + # larger points when few cells
+    ggrepel::geom_text_repel(data = centres, aes(label = Subcluster), colour = "black", size = 2.6, fontface = "bold",
+                             bg.colour = "white", bg.r = 0.15, min.segment.length = Inf, seed = 123) +
+    labs(title = sprintf("%s (%s cells)", cell_types[[ct]], format(nrow(d), big.mark = ",")), x = "UMAP 1", y = "UMAP 2") +
+    theme_classic(base_size = 8) +
+    theme(aspect.ratio = 1, legend.position = "none", axis.text = element_blank(), axis.ticks = element_blank(),
+          axis.line = element_line(linewidth = 0.3), plot.title = element_text(face = "bold", size = 8.5, hjust = 0.5))
+}
+umap_panels = lapply(names(cell_types), umap_cell_type)
+n_col = 3
+umap_rows = split(umap_panels, ceiling(seq_along(umap_panels) / n_col))
+p_umap = patchwork::wrap_plots(lapply(umap_rows, function(b) {
+  side = (n_col - length(b)) / 2
+  if (side == 0) return(patchwork::wrap_plots(b, nrow = 1))
+  patchwork::wrap_plots(c(list(patchwork::plot_spacer()), b, list(patchwork::plot_spacer())), nrow = 1,
+                        widths = c(side, rep(1, length(b)), side))
+}), ncol = 1)
+p_umap
+ggsave(file.path(res_dir, "Subclusters_UMAP_Vanderbilt.pdf"), p_umap, width = 7.2, height = 2.45 * length(umap_rows))
+```
+
+## 4. Links: features vs subcluster proportions
+
+Ground truth: proportion of each subcluster among all the cells of each patient, i.e. each subcluster is considered as a
+cell type, as for the cell type ground truth used in Deconvolution_Vanderbilt.Rmd. The true proportion of the cell type
+is the sum of the proportions of its subclusters. Link of every feature-subcluster pair of the same cell type: partial
+Spearman correlation across the 15 patients, controlling for the true proportion of the cell type.
+```{r links}
+n_cells_patient = table(meta$sample) # all the cells of each patient
+
+# Partial Spearman correlation of x and y controlling for z: ranks of x and y are regressed on the ranks of z and the
+# residuals correlated. Test with n - 3 degrees of freedom.
+rank_resid = function(v, z) unname(resid(lm(rank(v) ~ rank(z))))
+partial_spearman = function(x, y, z) {
+  r = cor(rank_resid(x, z), rank_resid(y, z))
+  n = length(x); t = r * sqrt((n - 3) / (1 - r^2))
+  c(rho = r, p = 2 * pt(-abs(t), n - 3))
+}
+
+# Subcluster proportions (patients x subclusters) and true proportion of the cell type
+gt_subclusters = lapply(setNames(names(cell_types), names(cell_types)), function(ct) {
+  cc = cells_all %>% filter(Cell_type == ct)
+  counts_sc = as.data.frame.matrix(table(factor(cc$sample, levels = samples), cc$Subcluster))
+  gt_sub = counts_sc[samples, cluster_order(colnames(counts_sc)), drop = FALSE] / as.vector(n_cells_patient[samples])
+  write.csv(gt_sub, file.path(out_dir, paste0("Groundtruth_subclusters_", ct, ".csv")))
+  gt_sub
+})
+totals = lapply(gt_subclusters, rowSums)
+
+links = do.call(rbind, lapply(compared, function(ct) {
+  gt_sub = gt_subclusters[[ct]]
+  do.call(rbind, lapply(features[[ct]], function(f) {
+    do.call(rbind, lapply(colnames(gt_sub), function(cl) {
+      test = partial_spearman(sub_mat[samples, f], gt_sub[samples, cl], totals[[ct]][samples])
+      data.frame(Cell_type = ct, Feature = f, Subcluster = cl, link = unname(test["rho"]), link_p = unname(test["p"]))
+    }))
+  }))
+}))
+```
+
+## 5. Pathway activity of the single cells (PROGENy)
+
+The cells of one cell type are read once and used twice:
+
+- Cell-type pseudobulk: for each patient, the raw counts of the cells of the cell type are summed and normalized to
+  counts per million (with the total counts of those cells), then log2(CPM + 1). It contains only the cells of the cell
+  type, unlike the pseudobulk of the whole tumour.
+- Single cells: the stored log1p(CP10k) values of each cell, for the subcluster profiles (step 7).
+
+Pathway activity is scored with decoupleR ULM and PROGENy in both cases. Cells are scored by chunks of 1,000 to keep
+memory low.
+```{r sc-pathways}
+progeny = read.csv("input/Pathways_collection_PROGENy.csv", row.names = 1) %>% transmute(source, target, mor = weight)
+net_genes = intersect(genes, unique(progeny$target))
+
+ulm_matrix = function(mat, net) { # samples/cells x pathways
+  res = run_ulm(mat = mat, network = net, .source = "source", .target = "target", .mor = "mor", minsize = 5)
+  res %>% select(source, condition, score) %>%
+    pivot_wider(names_from = source, values_from = score) %>%
+    tibble::column_to_rownames("condition") %>% as.matrix()
+}
+score_cells = function(expr, net, chunk = 1000) {
+  do.call(rbind, lapply(split(seq_len(ncol(expr)), (seq_len(ncol(expr)) - 1) %/% chunk), function(j) {
+    ulm_matrix(as.matrix(expr[, j, drop = FALSE]), net)
+  }))
+}
+
+pathways_file = file.path(out_dir, "Pathways_celltype_pseudobulk.csv")
+profiles_file = file.path(out_dir, "Subcluster_pathway_profiles.csv")
+if (!file.exists(pathways_file) || !file.exists(profiles_file)) {
+  sc_pathways = lapply(setNames(names(cell_types), names(cell_types)), function(ct) {
+    cells = cells_all %>% filter(Cell_type == ct)
+    idx = match(cells$cell, meta$cell)
+    expr = read_lognorm(idx, genes_keep = net_genes) # sparse, PROGENy genes only
+    cell_sample = meta$sample[match(colnames(expr), meta$cell)]
+
+    # Cell-type pseudobulk: sum of the raw counts of the cells of each patient -> log2(CPM + 1)
+    counts = to_counts(expr)
+    pb = sapply(samples, function(s) Matrix::rowSums(counts[, cell_sample == s, drop = FALSE]))
+    lib_size = sapply(samples, function(s) sum(meta$total_counts[meta$cell %in% colnames(expr)[cell_sample == s]]))
+    pb_log = log2(sweep(pb, 2, lib_size, "/") * 1e6 + 1)
+    pb_scores = ulm_matrix(pb_log[, lib_size > 0, drop = FALSE], progeny)
+    rm(counts); invisible(gc())
+
+    # Single cells: mean score per subcluster, z-scored across the subclusters of the cell type
+    scores = score_cells(expr, progeny)
+    means = apply(scores, 2, function(s) tapply(s, cells$Subcluster[match(rownames(scores), cells$cell)], mean))
+    z = scale(means)
+    rm(expr, scores); invisible(gc())
+
+    list(pseudobulk = data.frame(Cell_type = ct, Sample = rownames(pb_scores), n_cells = as.vector(table(cell_sample)[rownames(pb_scores)]),
+                                 pb_scores, check.names = FALSE),
+         subclusters = data.frame(Cell_type = ct, Subcluster = rownames(z)[row(z)], Pathway = colnames(z)[col(z)],
+                                  mean_score = as.vector(means), z = as.vector(z)))
+  })
+  write.csv(do.call(bind_rows, lapply(sc_pathways, `[[`, "pseudobulk")), pathways_file, row.names = FALSE)
+  write.csv(do.call(rbind, lapply(sc_pathways, `[[`, "subclusters")), profiles_file, row.names = FALSE)
+}
+celltype_pathways = read.csv(pathways_file, check.names = FALSE)
+subcluster_profiles = read.csv(profiles_file, check.names = FALSE)
+celltype_pathways %>% select(Cell_type, Sample, n_cells) %>% pivot_wider(names_from = Cell_type, values_from = n_cells)
+```
+
+## 6. Pathway profile of each feature
+
+Partial Spearman correlation, across the patients, between the feature and the pathway activity of the pseudobulk of
+its own cell type, controlling for the true proportion of the cell type (as for the links). Patients without cells of
+the cell type have no pseudobulk and are left out of the pathway steps (one patient without cancer cells). The profile then describes
+what is specific to the feature, not what all the features of the cell type share through its total abundance.
+```{r feature-profiles}
+feature_profiles = do.call(rbind, lapply(compared, function(ct) {
+  pw = celltype_pathways %>% filter(Cell_type == ct)
+  rownames(pw) = pw$Sample
+  pathways = setdiff(colnames(pw), c("Cell_type", "Sample", "n_cells"))
+  pts = intersect(samples, rownames(pw)) # patients with cells of the cell type (others have no pseudobulk)
+  do.call(rbind, lapply(features[[ct]], function(f) {
+    do.call(rbind, lapply(pathways, function(p) {
+      test = partial_spearman(sub_mat[pts, f], pw[pts, p], totals[[ct]][pts])
+      data.frame(Cell_type = ct, Feature = f, Pathway = p, rho = unname(test["rho"]), p_value = unname(test["p"]),
+                 n_patients = length(pts))
+    }))
+  }))
+}))
+write.csv(feature_profiles, file.path(out_dir, "Feature_pathway_profiles.csv"), row.names = FALSE)
+```
+
+## 7. Pathway similarity between features and subclusters
+
+Similarity of a feature and a subcluster: Spearman correlation across the pathways between the feature profile (step 6)
+and the subcluster profile (step 5: mean score of its cells, z-scored across the subclusters of the cell type).
+
+p-value by permutation: the feature residual (ranks after removing the total of the cell type) is shuffled across the
+patients, its profile is recomputed against the pathway residuals, and the similarity with every subcluster is
+recomputed (subcluster profiles fixed). The total of the cell type and the pseudobulk are not shuffled, so the null keeps
+both the total abundance and the correlation between pathways. Two-sided:
+p = (1 + number of permutations with |similarity| >= |observed|) / (n_perm + 1).
+```{r similarity}
+n_perm = 1000
+perm_p = function(null, observed) { # two-sided permutation p-value of each column
+  (1 + colSums(abs(null) >= matrix(abs(observed), nrow(null), length(observed), byrow = TRUE), na.rm = TRUE)) / (nrow(null) + 1)
+}
+
+# For each feature: its rank residuals on all patients (x_link, for the links) and on the patients with cells of the
+# cell type (x_pw, for the pathways), the pathway residuals, the subcluster profiles, the subcluster proportion
+# residuals (for section 9) and the permutation null of the similarity
+set.seed(123)
+sim_units = unlist(lapply(compared, function(ct) {
+  pw = celltype_pathways %>% filter(Cell_type == ct)
+  rownames(pw) = pw$Sample
+  cp = subcluster_profiles %>% filter(Cell_type == ct) %>% select(Subcluster, Pathway, z) %>%
+    pivot_wider(names_from = Pathway, values_from = z) %>% tibble::column_to_rownames("Subcluster") %>% as.matrix()
+  pathways = intersect(setdiff(colnames(pw), c("Cell_type", "Sample", "n_cells")), colnames(cp))
+  z = totals[[ct]][samples]
+  pts = intersect(samples, rownames(pw))
+  pw_resid = sapply(pathways, function(p) rank_resid(pw[pts, p], z[pts]))                # patients x pathways
+  cp_t = t(cp[, pathways, drop = FALSE])                                                  # pathways x subclusters
+  ey = sapply(colnames(cp_t), function(cl) rank_resid(gt_subclusters[[ct]][samples, cl], z)) # patients x subclusters
+  setNames(lapply(features[[ct]], function(f) {
+    x_pw = rank_resid(sub_mat[pts, f], z[pts])
+    list(Cell_type = ct, x_link = rank_resid(sub_mat[samples, f], z), x_pw = x_pw, idx_pw = match(pts, samples),
+         pw_resid = pw_resid, cp_t = cp_t, ey = ey,
+         null = cor(t(cor(replicate(n_perm, sample(x_pw)), pw_resid)), cp_t, method = "spearman")) # permutations x subclusters
+  }), features[[ct]])
+}), recursive = FALSE)
+
+similarity = do.call(rbind, lapply(names(sim_units), function(f) {
+  u = sim_units[[f]]
+  observed = cor(t(cor(u$x_pw, u$pw_resid)), u$cp_t, method = "spearman")[1, ] # profile (as in step 6) vs every subcluster
+  data.frame(Cell_type = u$Cell_type, Feature = f, Subcluster = colnames(u$cp_t),
+             similarity = unname(observed), similarity_p = unname(perm_p(u$null, observed)))
+})) %>% left_join(links, by = c("Cell_type", "Feature", "Subcluster"))
+write.csv(similarity, file.path(out_dir, "Feature_subcluster_pathway_similarity.csv"), row.names = FALSE)
+```
+
+## 8. Figures
+
+Heatmaps in the format of the multideconv benchmark tables (compute.benchmark): tiles without borders, values written
+in the tiles, same colours. Tiles have a fixed size (tile, inches) so that the figures stay compact.
+```{r heatmap-format}
+tile = 0.25 # inches per tile
+bench_heatmap = function(d, title = NULL, y_title = NULL, fill_name = "spearman's\nCorrelation", limits = c(-1, 1)) {
+  # d: columns x, y (factors), value, show (write the value in the tile)
+  ggplot(d, aes(x, y, fill = value)) +
+    geom_tile() +
+    geom_text(data = d %>% filter(show), aes(label = sprintf("%.2f", value)), size = 2.1) +
+    scale_fill_gradient2(mid = "#FBFEF9", low = "#0C6291", high = "#A63446", limits = limits, name = fill_name) +
+    scale_x_discrete(expand = c(0, 0)) + scale_y_discrete(expand = c(0, 0)) +
+    labs(x = NULL, y = y_title, title = title) +
+    theme_classic(base_size = 8) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1),
+          axis.title.y = element_text(face = "bold", size = 9),
+          plot.title = element_text(face = "bold", size = 9, hjust = 0.5))
+}
+```
+
+Pathway profiles of the features (page 1, values shown for p < p_cut) and of the subclusters (page 2, z-scores).
+```{r plot-profiles, fig.width=6, fig.height=12}
+pathway_levels = sort(unique(feature_profiles$Pathway))
+p_sub = patchwork::wrap_plots(lapply(compared, function(ct) {
+  d = feature_profiles %>% filter(Cell_type == ct) %>%
+    transmute(x = factor(Pathway, levels = pathway_levels), y = factor(feature_label(Feature), levels = rev(feature_label(features[[ct]]))),
+              value = rho, show = p_value < p_cut)
+  bench_heatmap(d, y_title = cell_types[[ct]])
+}), ncol = 1, guides = "collect") +
+  patchwork::plot_layout(widths = unit(length(pathway_levels) * tile, "in"),
+                         heights = unit(lengths(features[compared]) * tile, "in")) +
+  patchwork::plot_annotation(title = "PROGENy pathway profile of each multideconv feature",
+                             theme = theme(plot.title = element_text(size = 10, face = "bold")))
+
+z_lim = max(abs(subcluster_profiles$z)) * c(-1, 1)
+p_cl = patchwork::wrap_plots(lapply(compared, function(ct) {
+  d = subcluster_profiles %>% filter(Cell_type == ct) %>%
+    transmute(x = factor(Pathway, levels = pathway_levels), y = Subcluster, value = z, show = TRUE) %>%
+    mutate(y = factor(y, levels = rev(cluster_order(y))))
+  bench_heatmap(d, y_title = cell_types[[ct]], fill_name = "z-score\n(across\nsubclusters)", limits = z_lim)
+}), ncol = 1, guides = "collect") +
+  patchwork::plot_layout(widths = unit(length(pathway_levels) * tile, "in"),
+                         heights = unit(sapply(compared, function(ct) n_distinct(subcluster_profiles$Subcluster[subcluster_profiles$Cell_type == ct])) * tile, "in")) +
+  patchwork::plot_annotation(title = "PROGENy pathway profile of each single-cell subcluster",
+                             theme = theme(plot.title = element_text(size = 10, face = "bold")))
+
+n_cl_rows = n_distinct(with(subcluster_profiles[subcluster_profiles$Cell_type %in% compared, ], paste(Cell_type, Subcluster)))
+pdf(file.path(res_dir, "Pathway_profiles_features_subclusters_Vanderbilt.pdf"), width = 7,
+    height = max(n_cl_rows, sum(lengths(features[compared]))) * tile + 0.85 * length(compared) + 0.8) # sized for the longer page
+print(p_sub); print(p_cl)
+dev.off()
+```
+
+Links and pathway similarity side by side, with the same rows (subclusters) and columns (features: subgroups, then
+isolated features) for a cell type.
+Values are shown for p < p_cut (0.1; abundance: partial Spearman test across patients; pathway profiles: permutation
+of patients).
+```{r plot-links-similarity, fig.width=7.2, fig.height=6.2}
+# One block per cell type: subclusters in rows, features in columns, abundance and pathway profiles side by side.
+# Blocks in two rows (CD4, CD8 / B, NK, cancer) so that the figure fits a page width. Tiles have a fixed size (tile_in).
+tile_in = 0.21
+num = function(x) as.integer(sub("^Cluster ", "", x))
+fmt = function(v) sub("^(-?)0\\.", "\\1.", sprintf("%.2f", v)) # -0.57 -> -.57
+heat_df = bind_rows(
+  similarity %>% transmute(Cell_type, Feature, Subcluster, Measure = "Abundance", value = link, show = link_p < p_cut),
+  similarity %>% transmute(Cell_type, Feature, Subcluster, Measure = "Pathway\nprofiles", value = similarity, show = similarity_p < p_cut)) %>%
+  mutate(x = feature_label(Feature), y = num(Subcluster))
+block = function(ct) {
+  d = heat_df %>% filter(Cell_type == ct) %>%
+    mutate(x = factor(x, levels = feature_label(features[[ct]])), y = factor(y, levels = rev(sort(unique(y)))))
+  ggplot(d, aes(x, y, fill = value)) +
+    geom_tile() +
+    geom_text(data = d %>% filter(show), aes(label = fmt(value)), size = 2.1) +
+    facet_wrap(~Measure) +
+    scale_fill_gradient2(mid = "#FBFEF9", low = "#0C6291", high = "#A63446", limits = c(-1, 1), breaks = c(-1, -0.5, 0, 0.5, 1),
+                         name = "Spearman's correlation") +
+    scale_x_discrete(expand = c(0, 0)) + scale_y_discrete(expand = c(0, 0)) +
+    labs(title = cell_types[[ct]], x = NULL, y = "Subcluster") +
+    theme_classic(base_size = 7.5) +
+    theme(axis.text = element_text(size = 7, colour = "black"), axis.title = element_text(size = 7.5),
+          axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+          strip.background = element_blank(), strip.text = element_text(size = 7.5, face = "bold"),
+          panel.spacing.x = unit(0.12, "in"), plot.title = element_text(size = 9, face = "bold", hjust = 0.5),
+          plot.margin = margin(2, 6, 2, 2),
+          panel.widths = unit(rep(nlevels(d$x) * tile_in, 2), "in"), panel.heights = unit(nlevels(d$y) * tile_in, "in"))
+}
+# Blocks are placed with grid at their natural size (patchwork would stretch the fixed-size panels to align them):
+# blocks of a row side by side and top-aligned, rows centred, colour legend at the bottom
+rows = Filter(length, lapply(list(c("CD4.cells", "CD8.cells"), c("B.cells", "NK.cells", "Cancer")), intersect, compared))
+gap = 0.15 # inches between blocks
+grobs = lapply(setNames(compared, compared), function(ct) ggplotGrob(block(ct) + theme(legend.position = "none")))
+size_in = function(g) c(w = convertWidth(sum(g$widths), "in", TRUE), h = convertHeight(sum(g$heights), "in", TRUE))
+g_leg = ggplotGrob(block(compared[1]) +
+                   theme(legend.position = "bottom", legend.title = element_text(size = 7.5, vjust = 0.8), legend.text = element_text(size = 7),
+                         legend.key.width = unit(0.45, "in"), legend.key.height = unit(0.1, "in")))
+legend = g_leg$grobs[[which(g_leg$layout$name == "guide-box-bottom")]]
+leg_h = convertHeight(grobHeight(legend), "in", TRUE) + 0.1
+row_w = sapply(rows, function(r) sum(sapply(grobs[r], function(g) size_in(g)["w"])) + gap * (length(r) - 1))
+row_h = sapply(rows, function(r) max(sapply(grobs[r], function(g) size_in(g)["h"])))
+fig_w = max(row_w) + 0.1; fig_h = sum(row_h) + gap * (length(rows) - 1) + leg_h + 0.1
+draw_links_sim = function() {
+  grid.newpage()
+  top = fig_h - 0.05
+  for (i in seq_along(rows)) {
+    x = (fig_w - row_w[i]) / 2
+    for (ct in rows[[i]]) {
+      sz = size_in(grobs[[ct]])
+      pushViewport(viewport(x = unit(x, "in"), y = unit(top, "in"), width = unit(sz["w"], "in"), height = unit(sz["h"], "in"),
+                            just = c("left", "top")))
+      grid.draw(grobs[[ct]]); popViewport()
+      x = x + sz["w"] + gap
+    }
+    top = top - row_h[i] - gap
+  }
+  pushViewport(viewport(x = unit(fig_w / 2, "in"), y = unit(0.05, "in"), height = unit(leg_h, "in"), just = c("centre", "bottom")))
+  grid.draw(legend); popViewport()
+}
+draw_links_sim()
+pdf(file.path(res_dir, "Links_and_pathway_similarity_Vanderbilt.pdf"), width = fig_w, height = fig_h)
+draw_links_sim()
+invisible(dev.off())
+png(file.path(res_dir, "Links_and_pathway_similarity_Vanderbilt.png"), width = fig_w, height = fig_h, units = "in", res = 600)
+draw_links_sim()
+invisible(dev.off())
+c(width = fig_w, height = fig_h)
+```
+
+## 9. Pairs selected by chance
+
+How many pairs would pass by chance? A pair is selected when it has p < p_cut in both heatmaps with the same direction.
+The two tests share the feature values, so they are not independent and the number of pairs expected by chance is
+estimated by permutation: the patients are shuffled (one shuffle applied to all the features, which keeps their
+correlation), the links and the pathway similarities of all the pairs are recomputed with their p-values, and the
+selected pairs are counted. The p-value of each similarity uses the permutation null of step 7 (it depends only on the
+values of the feature, not on their order). 1,000 permutations.
+```{r chance-pairs}
+n_null = 1000
+count_selected = function(perm) { # perm: shuffle of all the patients, restricted to the pathway patients when needed
+  n = length(samples)
+  sum(sapply(sim_units, function(u) {
+    r = cor(u$x_link[perm], u$ey)[1, ]
+    link_p = 2 * pt(-abs(r * sqrt((n - 3) / (1 - r^2))), n - 3)
+    x_pw = u$x_pw[match(perm[perm %in% u$idx_pw], u$idx_pw)]
+    sim = cor(t(cor(x_pw, u$pw_resid)), u$cp_t, method = "spearman")[1, ]
+    sum(link_p < p_cut & perm_p(u$null, sim) < p_cut & sign(r) == sign(sim))
+  }))
+}
+set.seed(123)
+observed_pairs = count_selected(seq_along(samples))
+null_pairs = replicate(n_null, count_selected(sample(seq_along(samples))))
+chance_pairs = data.frame(p_cut = p_cut, n_permutations = n_null, observed = observed_pairs,
+                          null_mean = mean(null_pairs), null_median = median(null_pairs),
+                          null_95th = unname(quantile(null_pairs, 0.95)),
+                          p_value = (1 + sum(null_pairs >= observed_pairs)) / (n_null + 1),
+                          false_discovery = mean(null_pairs) / observed_pairs)
+chance_pairs
+write.csv(chance_pairs, file.path(out_dir, "Selected_pairs_vs_chance.csv"), row.names = FALSE)
+```
+
+## 10. Selected pairs
+
+Scatter plots of the pairs significant in both heatmaps (p < p_cut, 0.1) with the same direction (partial link and pathway
+similarity both positive or both negative): one block per pair, three blocks per row.
+
+- Partial link (left panel of a block): one point per patient. Axes are the ranks of the subcluster proportion and of the
+  feature estimate after removing the ranks of the true proportion of the cell type (residuals of the partial
+  Spearman), so the correlation of the points is the partial Spearman of the heatmap.
+- Pathway similarity (right panel): one point per PROGENy pathway. x: subcluster profile (z-score across subclusters),
+  y: feature profile (partial Spearman with the pseudobulk pathways). The Spearman of the points is the similarity.
+```{r scatter-significant, fig.width=10.8, fig.height=6.2}
+sel = similarity %>%
+  filter(link_p < p_cut, similarity_p < p_cut, sign(link) == sign(similarity)) %>%
+  arrange(match(Cell_type, names(cell_types)), match(Feature, unlist(features)), num(Subcluster))
+sel %>% select(Cell_type, Feature, Subcluster, link, link_p, similarity, similarity_p)
+write.csv(sel, file.path(out_dir, "Selected_pairs.csv"), row.names = FALSE)
+
+# One block per pair: abundance link (one point per patient) and pathway similarity (one point per PROGENy pathway),
+# two square panels side by side; blocks in 3 columns
+pair_block = function(i) {
+  r = sel[i, ]
+  z = totals[[r$Cell_type]][samples]
+  link_df = data.frame(Subcluster_resid = rank_resid(gt_subclusters[[r$Cell_type]][samples, r$Subcluster], z),
+                       Feature_resid = rank_resid(sub_mat[samples, r$Feature], z))
+  sp = feature_profiles %>% filter(Feature == r$Feature) %>% select(Pathway, Feature_profile = rho)
+  cp = subcluster_profiles %>% filter(Cell_type == r$Cell_type, Subcluster == r$Subcluster) %>% select(Pathway, Subcluster_profile = z)
+  sim_df = inner_join(sp, cp, by = "Pathway")
+  base = list(geom_hline(yintercept = 0, colour = "grey85", linewidth = 0.3), geom_vline(xintercept = 0, colour = "grey85", linewidth = 0.3),
+              scale_y_continuous(expand = expansion(mult = 0.08)),
+              theme_classic(base_size = 7),
+              theme(aspect.ratio = 1, axis.text = element_text(colour = "black", size = 6), axis.line = element_line(linewidth = 0.3),
+                    axis.ticks = element_line(linewidth = 0.3), plot.title = element_text(face = "bold", size = 7.5),
+                    plot.subtitle = element_text(size = 6.5, margin = margin(b = 2)),
+                    plot.title.position = "plot", plot.margin = margin(2, 4, 2, 2)))
+  p_link = ggplot(link_df, aes(Subcluster_resid, Feature_resid)) + base +
+    geom_smooth(method = "lm", formula = y ~ x, se = FALSE, colour = "grey50", linewidth = 0.4) +
+    geom_point(size = 1, colour = "grey15") +
+    labs(title = sprintf("%s: %s / %s", cell_types[[r$Cell_type]], feature_label(r$Feature), r$Subcluster),
+         subtitle = sprintf("partial rho = %.2f, p = %.2g", r$link, r$link_p),
+         x = "Subcluster proportion", y = "Feature estimate")
+  p_sim = ggplot(sim_df, aes(Subcluster_profile, Feature_profile)) + base +
+    geom_point(size = 1, colour = "grey15") +
+    ggrepel::geom_text_repel(aes(label = Pathway), size = 1.7, max.overlaps = Inf, min.segment.length = 0.2,
+                             segment.size = 0.2, box.padding = 0.15, seed = 123) +
+    labs(title = " ", subtitle = sprintf("rho = %.2f, p = %.2g", r$similarity, r$similarity_p), x = "Subcluster profile", y = "Feature profile")
+  patchwork::wrap_plots(p_link, p_sim, nrow = 1)
+}
+blocks = lapply(seq_len(nrow(sel)), pair_block)
+n_col = 3 # blocks per row; an incomplete last row is centred
+rows = split(blocks, ceiling(seq_along(blocks) / n_col))
+p_pairs = patchwork::wrap_plots(lapply(rows, function(b) {
+  side = (n_col - length(b)) / 2
+  if (side == 0) return(patchwork::wrap_plots(b, nrow = 1))
+  patchwork::wrap_plots(c(list(patchwork::plot_spacer()), b, list(patchwork::plot_spacer())), nrow = 1,
+                        widths = c(side, rep(1, length(b)), side))
+}), ncol = 1)
+p_pairs
+ggsave(file.path(res_dir, "Scatter_significant_pairs_Vanderbilt.pdf"), p_pairs, width = 3.6 * n_col, height = 1.95 * ceiling(nrow(sel) / n_col) + 0.3)
+```

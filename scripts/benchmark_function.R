@@ -58,10 +58,11 @@ benchmarking_deconvolution <- function(multideconv, others, groundtruth, cells_e
 
   g <- ggplot(long, aes(Cell_type, Tool, fill = r)) +
     geom_tile() +
-    geom_text(data = subset(long, p < pval), aes(label = round(r, 2))) +
+    # every correlation is printed, significant or not
+    geom_text(aes(label = sprintf("%.2f", round(r, 2) + 0))) +
     scale_fill_gradient2(mid = "#FBFEF9", low = "#0C6291", high = "#A63446", limits = c(-1, 1), na.value = "grey50") +
     labs(x = NULL, y = NULL, fill = paste0(corr_type, "'s\nCorrelation"), title = file_name,
-         subtitle = paste0("Showing correlations (pval<", pval, "); multideconv = best feature per cell type")) +
+         subtitle = "All correlations shown; multideconv = best feature per cell type") +
     theme_classic() +
     scale_x_discrete(expand = c(0, 0), drop = FALSE) +
     scale_y_discrete(expand = c(0, 0)) +
@@ -72,5 +73,5 @@ benchmarking_deconvolution <- function(multideconv, others, groundtruth, cells_e
   print(g)
   dev.off()
 
-  list(correlation = corr, long = long, best_features = best_feature)
+  list(correlation = corr, long = long, best_features = best_feature, plot = g)
 }

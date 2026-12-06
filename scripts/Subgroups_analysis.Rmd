@@ -9,10 +9,11 @@ Set up environment
 ```{r setup, include=FALSE}
 library(multideconv)
 library(dplyr)
-library(factoextra)
 library(DeconRNASeq)
 library(doParallel)
 set.seed(123) #For reproducibility
+res_dir = "Results/Subgroups_Mariathasan" # figures of this analysis
+dir.create(res_dir, recursive = TRUE, showWarnings = FALSE)
 ```
 
 Deconvolution (raw counts, TPM-normalized by multideconv). Cached in output/Mariathasan/: delete the file to recompute it
@@ -23,10 +24,26 @@ if (!file.exists(deconv_file)) {
   deconv = compute.deconvolution(raw_counts, normalized = T,
                                  credentials.mail = Sys.getenv("CBSX_EMAIL"),
                                  credentials.token = Sys.getenv("CBSX_TOKEN"),
-                                 file_name = "Mariathasan", doParallel = T, workers = 5)
+                                 file_name = "Mariathasan", doParallel = T, workers = 2)
   file.rename("Results/Deconvolution_Mariathasan.csv", deconv_file)
 }
 deconv = read.csv(deconv_file, row.names = 1, check.names = FALSE)
+
+# The BPRNACan, BPRNACanProMet, BPRNACan3DProMet and CCLE-TIL10 signatures of multideconv are in a subfolder (MCPcounter/) of
+# the package signatures that compute.deconvolution() does not read. Their estimates are computed apart, with copies in
+# output/signatures used as custom signatures, and appended to the cached deconvolution (skipped once they are in it).
+if (!any(grepl("_BPRNACan_", colnames(deconv)))) {
+  extra_names = c("BPRNACan", "BPRNACanProMet", "BPRNACan3DProMet", "CCLE-TIL10")
+  extra_sigs = paste0("output/signatures/", extra_names, ".txt")
+  dir.create("Results/custom_signatures", showWarnings = FALSE)
+  file.copy(extra_sigs, "Results/custom_signatures")
+  deconv_extra = compute.deconvolution(read.csv("input/Mariathasan/raw_counts_Mariathasan.csv", row.names = 1), methods = c("CBSX", "Epidish", "DeconRNASeq", "DWLS"), signatures_select = extra_names,
+                                       normalized = T, credentials.mail = Sys.getenv("CBSX_EMAIL"),
+                                       credentials.token = Sys.getenv("CBSX_TOKEN"), return = F, doParallel = T, workers = 2)
+  file.remove(file.path("Results/custom_signatures", basename(extra_sigs)))
+  deconv = cbind(deconv, deconv_extra[rownames(deconv), , drop = FALSE])
+  write.csv(deconv, deconv_file)
+}
 ```
 
 Cell subgroups (the CSVs written by multideconv to Results/ are moved to output/Mariathasan/)
@@ -39,131 +56,7 @@ for (f in c("Deconvolution_after_subgrouping_Mariathasan.csv", "Cell_subgroups_M
 }
 ```
 
-#################### Result 1: Subgroup quality 
-
-Extract base composition from subgroups
-```{r}
-extract_base_composition <- function(composition, subgroups) {
-
-  idx <- grep("Subgroup", composition)
-
-  if (length(idx) == 0) return(composition)
-
-  features = composition[idx] #Extract subgroup name
-
-  # Iterate over all subgroups
-  for (feature in features) {
-    new_elements <- subgroups[[feature]]
-    composition <- c(composition, new_elements)
-    composition <- composition[composition != feature]  # Remove subgroup already decompose
-  }
-
-  # Recursive
-  extract_base_composition(composition, subgroups)
-}
-```
-
-Assign clusters per subgroups
-```{r}
-cells_types = multideconv:::compute.cell.types(deconv)[[1]] #Extract original deconvolution per cell type
-cells_types_subgroups = subgroups[["Deconvolution subgroups per cell types"]] #Extract cell subgroups matrices
-deconv_subgroups_nested = subgroups[["Deconvolution subgroups composition"]] #Extract cell subgroups composition (nested: cell type -> subgroup -> features)
-deconv_subgroups = list()
-for (.ct in names(deconv_subgroups_nested)){
-  deconv_subgroups = c(deconv_subgroups, deconv_subgroups_nested[[.ct]])
-  rm(.ct)
-}
-
-cell_clusters = list()
-all_cells = c()
-cont_clust = 1
-
-## Iterate over cell types and assign clusters based on subgroups
-for(i in 1:length(cells_types)){
-  if(!is.null(cells_types_subgroups[[i]]) && ncol(cells_types_subgroups[[i]]) > 0){
-
-    cell_subgroups = colnames(cells_types_subgroups[[i]])
-    feature_to_cluster = c()
-
-    for(feature in cell_subgroups){
-      composition = extract_base_composition(feature, deconv_subgroups)
-      all_cells = c(all_cells, composition)
-      # Assign cluster id to all features in the composition
-      feature_to_cluster[composition] = cont_clust  
-      cont_clust = cont_clust + 1
-    }
-
-    cell_clusters[[i]] = feature_to_cluster
-    names(cell_clusters)[i] = names(cells_types)[i]
-  } else {
-    cell_clusters[[i]] = NULL
-  }
-}
-```
-
-Analysis silohuette scores
-```{r}
-library(knitr)
-
-sil_results = data.frame(Cell_Type = character(), k_subgroups = integer(), k_hierarchical = integer(), Silhouette_Subgroups = numeric(), Silhouette_Raw = numeric(), stringsAsFactors = FALSE)
-
-for (i in 1:length(cell_clusters)){
-  clust_vec = cell_clusters[[i]]
-  n_clust = length(unique(clust_vec))
-  # Skip cell types with fewer than 2 subgroups or missing name
-  if(is.null(clust_vec) || n_clust < 2) next
-  cells = names(cell_clusters)[i]
-  if(is.null(cells) || cells == "") next
-  feat_names = names(clust_vec)
-  k_sub = n_clust
-
-  # --- Baseline: hierarchical clustering of all raw features with gap statistic k ---
-  # Features of this cell type as defined by multideconv (same split used to build the subgroups)
-  mat = cells_types[[cells]]
-  mat = mat[, apply(mat, 2, var, na.rm = TRUE) > 0, drop = FALSE]
-  if(ncol(mat) < 3) next
-  dist_mat <- as.dist(1 - cor(mat, method = "spearman"))
-  k_stats = factoextra::fviz_nbclust(t(mat), FUN = hcut, method = "gap_stat",
-                                     k.max = ncol(mat) - 1, diss = dist_mat)
-  k_hc = as.numeric(k_stats$data$clusters[which.max(k_stats$data$gap)])
-  if(k_hc < 2) next
-  hc <- hclust(dist_mat)
-  best_labels <- cutree(hc, k = k_hc)
-  # Exclude singletons, as for the subgroups below (their silhouette is 0 by convention, not a quality measure)
-  non_singleton_hc = names(table(best_labels)[table(best_labels) >= 2])
-  best_labels = best_labels[best_labels %in% non_singleton_hc]
-  if(length(unique(best_labels)) < 2) next
-  dist_hc <- as.dist(1 - cor(mat[, names(best_labels), drop = FALSE], method = "spearman"))
-  sil_hc_obj <- cluster::silhouette(best_labels, dist_hc)
-  if(!is.matrix(sil_hc_obj)) next
-  sil_hc <- mean(sil_hc_obj[, 3])
-
-  # --- Subgrouping: silhouette of the correlation-based subgroup assignment ---
-  # Restrict to base features present in deconv (some may have been filtered inside compute.deconvolution.analysis)
-  feat_in_deconv = feat_names[feat_names %in% colnames(deconv)]
-  clust_vec_matched = clust_vec[feat_names %in% colnames(deconv)]
-  # Exclude singletons (clusters with only 1 feature — silhouette is undefined for them)
-  non_singleton = names(table(clust_vec_matched)[table(clust_vec_matched) >= 2])
-  feat_in_deconv = feat_in_deconv[clust_vec_matched %in% non_singleton]
-  clust_vec_matched = clust_vec_matched[clust_vec_matched %in% non_singleton]
-  if(length(unique(clust_vec_matched)) < 2) next
-  mat_sub = deconv[, feat_in_deconv, drop = FALSE]
-  dist_sub <- as.dist(1 - cor(mat_sub, method = "spearman"))
-  sil_your_obj <- cluster::silhouette(clust_vec_matched, dist_sub)
-  if(!is.matrix(sil_your_obj)) next
-  sil_your <- mean(sil_your_obj[, 3])
-
-  sil_results = rbind(sil_results, data.frame(
-    Cell_Type = cells, k_subgroups = k_sub, k_hierarchical = k_hc,
-    Silhouette_Subgroups = round(sil_your, 3), Silhouette_Raw = round(sil_hc, 3)))
-}
-
-sil_results$Improvement = round(sil_results$Silhouette_Subgroups - sil_results$Silhouette_Raw, 3)
-write.csv(sil_results, "output/Subgroup_quality/Silhouette_subgroups_vs_hierarchical.csv", row.names = FALSE)
-knitr::kable(sil_results, col.names = c("Cell Type", "k (Subgroups)", "k (Hierarchical)", "Silhouette (Subgroups)", "Silhouette (Raw)", "Improvement"), align = "lrrrrr", caption = "Silhouette score comparison: subgrouped vs raw deconvolution features")
-```
-
-#################### Result 2: Structure preservation
+#################### Subgroup quality: structure preservation
 
 Raw and subgrouped matrices
 ```{r}
@@ -209,7 +102,7 @@ p_r2 = ggplot(r2_results, aes(x = reorder(Cell_type, R2, median), y = R2)) +
   theme(plot.title = element_text(face = "bold"))
 
 p_r2
-ggsave("Results/R2_features_vs_subgroups.pdf", plot = p_r2, width = 7, height = 8)
+ggsave(file.path(res_dir, "R2_features_vs_subgroups.pdf"), plot = p_r2, width = 7, height = 8)
 ```
 
 Patient similarity: pairwise distances with raw vs subgrouped features
@@ -234,5 +127,5 @@ p_dist = ggplot(dist_df, aes(x = Raw, y = Subgrouped)) +
   theme(plot.title = element_text(face = "bold"))
 
 p_dist
-ggsave("Results/Patient_distances_raw_vs_subgroups.pdf", plot = p_dist, width = 6, height = 6)
+ggsave(file.path(res_dir, "Patient_distances_raw_vs_subgroups.pdf"), plot = p_dist, width = 6, height = 6)
 ```

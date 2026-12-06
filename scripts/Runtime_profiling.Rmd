@@ -19,9 +19,7 @@ set.seed(123)
 # Gide cohort (73 samples) of the melanoma data: log2(TPM + 1) values, converted back to linear TPM
 load("input/Melanoma/dataInput_Melanoma.RData") # counts, traitData
 gide_samples <- rownames(traitData)[traitData$Cohort == "Gide"]
-counts <- 2^counts[, gide_samples] - 1
-n_samples <- ncol(counts)
-n_genes   <- nrow(counts)
+counts <- data.frame(2^counts[, gide_samples] - 1, check.names = FALSE) # linear TPM, as a data.frame like compute.deconvolution() passes it to the methods
 ```
 
 ## Load single-cell reference (for second-generation methods)
@@ -42,6 +40,8 @@ time_block <- function(expr) {
 
 path_signatures <- system.file("signatures", package = "multideconv")
 sig_files       <- list.files(path_signatures, full.names = TRUE, pattern = "\\.txt$")
+# + the BPRNACan, BPRNACanProMet, BPRNACan3DProMet and CCLE-TIL10 signatures of multideconv (in its MCPcounter/ subfolder), added as custom signatures in every deconvolution of the paper
+sig_files       <- c(sig_files, paste0("output/signatures/", c("BPRNACan", "BPRNACanProMet", "BPRNACan3DProMet", "CCLE-TIL10"), ".txt"))
 sig_names       <- tools::file_path_sans_ext(basename(sig_files))
 
 cbsx_mail  <- Sys.getenv("CBSX_EMAIL")
@@ -143,6 +143,8 @@ save(timing_rows, per_sig_rows, file = "output/Runtime/Runtime_checkpoint_1gen.R
 Each method uses the metacell sc reference from the multideconv package.
 
 ```{r profile-second-gen}
+# Slow (hours) and independent of the signatures: skipped when its checkpoint exists (delete it to recompute)
+if (!file.exists("output/Runtime/Runtime_checkpoint_2gen.RData")) {
 sc_methods   <- c("Autogenes", "BayesPrism", "Bisque", "CPM", "SCDC") #MuSic
 timing_cache <- "output/Runtime/sc_timing_cache"
 dir.create(timing_cache, showWarnings = FALSE, recursive = TRUE)
@@ -194,6 +196,7 @@ invisible(lapply(sc_methods, function(m) {
   if (file.exists(f)) file.remove(f)
 }))
 cat("Timing cache files removed.\n")
+}
 ```
 
 ---
@@ -213,7 +216,7 @@ deconv_full <- read.csv("output/Melanoma/Deconvolution_Melanoma.csv", row.names 
 
 t_int <- time_block(
   subgroups_tmp <- compute.deconvolution.analysis(
-    deconvolution = deconv_full, corr = 0.7, seed = 123
+    deconvolution = deconv_full, corr = 0.7
   )
 )
 cat(sprintf("  Integration: %.1f s\n", t_int))
