@@ -1,0 +1,249 @@
+---
+title: "Interpretability of the subgroups model predicting Gide"
+author: "Marcelo Hurtado"
+date: "2026-12-07"
+output: html_document
+---
+
+The subgroups model trained on the other 5 melanoma cohorts reached its highest held-out AUROC on Gide (ML_analysis.Rmd).
+Can features of the same cell type in this model have opposite associations with response in Gide and follow different
+pathway activities? For each such feature: its importance and effect in the model (SHAP on Gide), its expression
+profile estimated in Gide (multideconv::compute_expression_profiles) and the PROGENy pathway activities of that profile
+(multideconv::compute_profile_pathways).
+
+```{r setup, include=FALSE}
+here::i_am("scripts/Interpretability_Gide.Rmd")
+knitr::opts_knit$set(root.dir = here::here())
+library(multideconv)
+library(caret)
+library(dplyr)
+library(ggplot2)
+set.seed(123)
+res_dir = "Results/Interpretability_Gide" # figures of this analysis
+out_dir = "output/Melanoma/Interpretability_Gide" # cached SHAP values and tables
+```
+
+## Input
+
+Same samples as ML_analysis.Rmd. counts = log2(TPM + 1); the deconvolution was run on linear TPM, and so are the
+expression profiles (2^counts - 1).
+```{r load}
+dir.create(res_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+load("input/Melanoma/dataInput_Melanoma.RData") # counts (genes x samples), traitData (Response, Cohort)
+deconv = read.csv("output/Melanoma/Deconvolution_Melanoma.csv", row.names = 1, check.names = FALSE)
+shared = intersect(rownames(deconv), rownames(traitData))
+deconv = deconv[shared, ]
+traitData = traitData[shared, ]
+
+train = rownames(traitData)[traitData$Cohort != "Gide"]
+gide = rownames(traitData)[traitData$Cohort == "Gide"]
+response = ifelse(traitData[gide, "Response"] == "NR", "NR", "R")
+table(response)
+```
+
+## Model and features of Gide
+
+The model (and its predictions on Gide) cached by ML_analysis.Rmd. Only the model was saved, not the subgroups and the
+scaling it was trained with, so they are rebuilt here exactly as in ML_analysis.Rmd (prepare_multideconv_folds on the 5
+training cohorts, then the pooled scaling); the checks below stop if they do not match the model.
+```{r model}
+model = readRDS("output/Melanoma/ML_LODO/ML_model_Subgroups_out_Gide.rds")
+pred = readRDS("output/Melanoma/ML_LODO/ML_pred_Subgroups_out_Gide.rds")
+model$method
+
+# Subgroups learned on the 5 training cohorts
+subgroups = compute.deconvolution.analysis(deconv[train, ], corr = 0.7, corr_type = "spearman", zero_thr = 0.9, cv_thr = 0.1,
+                                           batch = traitData[train, "Cohort"], cells_extra = NULL,
+                                           return = FALSE, verbose = FALSE)
+
+# Pooled scaling: mean and SD of the training samples
+train_features = subgroups[["Deconvolution matrix"]]
+center = colMeans(train_features)
+scale = apply(train_features, 2, sd)
+scale[!is.finite(scale) | scale == 0] = 1
+scale_features = function(x) {
+  x = as.matrix(x[, names(center)])
+  as.data.frame(sweep(sweep(x, 2, center, "-"), 2, scale, "/"))
+}
+
+# Training features: identical to the ones of the model
+X_train = scale_features(train_features)
+model_train = model$trainingData
+model_train$.outcome = NULL
+stopifnot(identical(colnames(model_train), make.names(colnames(X_train))),
+          max(abs(as.matrix(model_train) - as.matrix(X_train))) == 0)
+
+# Gide: projected onto the training subgroups and scaled with the training values
+gide_raw = replicate_deconvolution_subgroups(subgroups, deconv[gide, ])
+X_gide = scale_features(gide_raw)
+colnames(X_gide) = colnames(model_train)
+prob_gide = predict(model, X_gide, type = "prob")[, "yes"]
+stopifnot(max(abs(prob_gide - pred$Predictions$yes)) == 0) # same predictions as in ML_analysis.Rmd
+```
+
+## ROC curve on Gide
+
+ROC curve of the held-out predictions (saved by ML_analysis.Rmd), with the AUROC and the pointwise 95% bootstrap band
+of pipeML (stratified, 1000 resamples).
+```{r roc, fig.width=5, fig.height=5}
+auroc = pred$AUC$AUROC
+roc = pred$Metrics %>% select(fpr, Sensitivity) # one point per threshold, from the highest predicted probability down
+roc = rbind(data.frame(fpr = 0, Sensitivity = 0), roc, data.frame(fpr = 1, Sensitivity = 1))
+
+p_roc = ggplot(roc, aes(x = fpr, y = Sensitivity)) +
+  geom_ribbon(data = pred$Curve_bands$ROC, aes(x = fpr, ymin = lower, ymax = upper), inherit.aes = FALSE,
+              fill = "#D7191C", alpha = 0.2) +
+  geom_abline(slope = 1, intercept = 0, colour = "grey60", linetype = "dashed") +
+  geom_path(colour = "#D7191C", linewidth = 1) +
+  annotate("text", x = 0.6, y = 0.1, size = 3.8,
+           label = sprintf("AUROC = %.2f [%.2f-%.2f]", auroc$estimate, auroc$lower, auroc$upper)) +
+  coord_equal() +
+  labs(x = "1 - Specificity", y = "Sensitivity",
+       title = "Subgroups model: held-out Gide",
+       subtitle = paste0("Trained on the 5 other cohorts | ", sum(response == "R"), " R, ", sum(response == "NR"), " NR")) +
+  theme_classic(base_size = 11)
+p_roc
+ggsave(file.path(res_dir, "ROC_curve_Subgroups_Gide.pdf"), p_roc, width = 5, height = 5)
+```
+
+## SHAP values on Gide
+
+SHAP values of the model for every Gide sample (fastshap, as pipeML::compute_shap_values: 100 Monte Carlo simulations,
+adjusted so that the SHAP values of a sample sum to its prediction minus the average prediction). The background data
+are the training samples. Cached in out_dir: delete the file to recompute it.
+```{r shap}
+shap_file = file.path(out_dir, "SHAP_Gide.rds")
+if (!file.exists(shap_file)) {
+  pred_fun = function(object, newdata) predict(object, newdata, type = "prob")[, "yes"]
+  shap = fastshap::explain(object = model, X = model_train, pred_wrapper = pred_fun, newdata = X_gide,
+                           nsim = 100, adjust = TRUE, seed = 123)
+  shap = as.data.frame(shap)
+  rownames(shap) = gide
+  saveRDS(shap, shap_file)
+}
+shap = readRDS(shap_file)
+colnames(shap) = names(center) # original feature names (same order as the model features)
+```
+
+## Features of the model
+
+For every feature of the model:
+
+- Importance: mean |SHAP| over the Gide samples, and its rank among the features of the model.
+- Effect in the model: Spearman between the feature value and its SHAP value (> 0: a higher value raises the predicted
+  probability of response).
+- Association with response in Gide: Wilcoxon test between responders and non-responders, effect size AUC = probability
+  that a responder has a higher value than a non-responder (as in Response_association_Mariathasan.Rmd).
+- Cell type and members (the method-signature estimates that form the subgroup).
+```{r importance}
+composition = unlist(subgroups[["Deconvolution subgroups composition"]], recursive = FALSE)
+names(composition) = unlist(lapply(subgroups[["Deconvolution subgroups composition"]], names)) # e.g. B.cells_Subgroup.1
+
+features = list()
+for (f in colnames(shap)) {
+  is_subgroup = grepl("_Subgroup\\.[0-9]+$", f)
+  cell_type = if (is_subgroup) sub("_Subgroup\\.[0-9]+$", "", f) else sub("^.*_", "", f)
+  members = if (is_subgroup) composition[[f]] else f
+  x_r = gide_raw[response == "R", f]
+  x_nr = gide_raw[response == "NR", f]
+  w = suppressWarnings(wilcox.test(x_r, x_nr, exact = FALSE))
+  features[[f]] = data.frame(Feature = f,
+                             Cell_type = cell_type,
+                             Mean_abs_SHAP = mean(abs(shap[, f])),
+                             SHAP_direction = suppressWarnings(cor(X_gide[, make.names(f)], shap[, f], method = "spearman")),
+                             AUC_Gide = unname(w$statistic) / (length(x_r) * length(x_nr)),
+                             p_Gide = w$p.value,
+                             N_members = length(members),
+                             Members = paste(members, collapse = "; "))
+}
+features = do.call(rbind, features) %>% arrange(desc(Mean_abs_SHAP))
+features$Rank = seq_len(nrow(features))
+features$FDR_Gide = p.adjust(features$p_Gide, method = "BH") # across all the features of the model
+```
+
+## Opposite associations with response within a cell type
+
+Cell types with at least one feature
+higher in responders and one higher in non-responders in Gide (Wilcoxon, FDR < 0.05, Benjamini-Hochberg across all the
+features).
+```{r opposite}
+significant = features %>% filter(FDR_Gide < 0.05)
+opposite_types = significant %>%
+  group_by(Cell_type) %>%
+  filter(any(AUC_Gide > 0.5) & any(AUC_Gide < 0.5)) %>%
+  pull(Cell_type) %>%
+  unique()
+opposite = significant %>%
+  filter(Cell_type %in% opposite_types) %>%
+  mutate(Higher_in = ifelse(AUC_Gide > 0.5, "R", "NR")) %>%
+  arrange(Cell_type, desc(AUC_Gide))
+opposite[, c("Cell_type", "Feature", "Rank", "SHAP_direction", "AUC_Gide", "p_Gide", "FDR_Gide", "Members")]
+
+# Spearman between the opposite features of each cell type
+for (cell in opposite_types) {
+  f_cell = opposite$Feature[opposite$Cell_type == cell]
+  print(round(cor(gide_raw[, f_cell], method = "spearman"), 2))
+}
+```
+
+## Expression profiles and pathway activities
+
+Expression profile of each of these features in Gide: for every gene, non-negative least squares of its expression
+(linear TPM) across the 73 Gide samples on the proportions of each method-signature combination, then the median of the
+members' profiles for a subgroup (multideconv::compute_expression_profiles, with the subgroups learned on the 5 training
+cohorts). One profile per feature for the cohort, not per sample.
+```{r profiles}
+tpm_gide = 2^counts[, gide] - 1
+profiles = compute_expression_profiles(tpm_gide, deconv[gide, ], subgroups = subgroups)
+profiles_opposite = profiles[, opposite$Feature, drop = FALSE]
+write.csv(profiles_opposite, file.path(out_dir, "Opposite_associations_profiles_Gide.csv"))
+```
+
+PROGENy pathway activities of each profile: decoupleR ULM on log2(profile + 1), Benjamini-Hochberg across the 14
+pathways of each profile (multideconv::compute_profile_pathways).
+```{r profile-pathways, fig.width=8, fig.height=4}
+progeny = read.csv("input/Pathways_collection_PROGENy.csv", row.names = 1)
+pathways_opposite = compute_profile_pathways(profiles_opposite, network = progeny)
+pathways_opposite = pathways_opposite %>% left_join(opposite[, c("Feature", "Cell_type", "Higher_in")], by = "Feature")
+write.csv(opposite, file.path(out_dir, "Opposite_associations_Gide.csv"), row.names = FALSE)
+write.csv(pathways_opposite, file.path(out_dir, "Opposite_associations_profile_pathways_Gide.csv"), row.names = FALSE)
+pathways_opposite %>% filter(p_adj < 0.05) %>% arrange(Feature, desc(Score))
+```
+
+Figure: for each of these cell types, values of each feature in responders and non-responders (left) and the PROGENy
+pathway activities of its expression profile (right; * adjusted p-value < 0.05).
+```{r opposite-plot, fig.width=13, fig.height=5}
+for (cell in opposite_types) {
+  f_cell = opposite %>% filter(Cell_type == cell)
+  short = gsub("_", "_\n", f_cell$Feature) # long names over several lines
+  label = paste0(short, "\nAUC = ", sprintf("%.2f", f_cell$AUC_Gide), ", FDR = ", signif(f_cell$FDR_Gide, 2),
+                 "\nSHAP rank ", f_cell$Rank)
+  names(label) = f_cell$Feature
+
+  values = list()
+  for (f in f_cell$Feature) values[[f]] = data.frame(Feature = label[f], Response = response, Value = gide_raw[, f])
+  values = do.call(rbind, values)
+  values$Feature = factor(values$Feature, levels = label)
+
+  p_values = ggplot(values, aes(x = Response, y = Value, fill = Response)) +
+    geom_boxplot(outlier.shape = NA, width = 0.6) +
+    geom_jitter(width = 0.15, size = 1, alpha = 0.6) +
+    facet_wrap(~ Feature, scales = "free_y") +
+    scale_fill_manual(values = c("NR" = "#2C7BB6", "R" = "#D7191C"), guide = "none") +
+    labs(x = NULL, y = "Estimate") +
+    theme_classic(base_size = 10) +
+    theme(strip.text = element_text(size = 8))
+
+  # Pathway activities of the profiles (same feature order and labels as on the left)
+  profiles_cell = profiles_opposite[, f_cell$Feature, drop = FALSE]
+  colnames(profiles_cell) = paste0(short, "\n(higher in ", f_cell$Higher_in, ")")
+  p_pathways = attr(compute_profile_pathways(profiles_cell, network = progeny), "plot") +
+    theme(strip.text = element_text(size = 8))
+
+  p_cell = patchwork::wrap_plots(p_values, p_pathways, nrow = 1, widths = c(1, 1.3)) +
+    patchwork::plot_annotation(title = paste0(cell, ": opposite associations with response in Gide"))
+  print(p_cell)
+  ggsave(file.path(res_dir, paste0("Opposite_associations_", cell, "_Gide.pdf")), p_cell, width = 13, height = 5)
+}
+```

@@ -1,0 +1,3 @@
+"Feature","Cell_type","Mean_abs_SHAP","SHAP_direction","AUC_Gide","p_Gide","N_members","Members","Rank","FDR_Gide","Higher_in"
+"DeconRNASeq_CBSX.Zilionis.scRNAseq_Macrophages.M2","Macrophages.M2",0.00284363323314755,0.878659992228593,0.706924315619968,0.00290364981202942,1,"DeconRNASeq_CBSX.Zilionis.scRNAseq_Macrophages.M2",46,0.0397341553225078,"R"
+"Macrophages.M2_Subgroup.4","Macrophages.M2",0.00286328122778872,-0.914599531037887,0.289049919484702,0.00280777536016554,3,"CBSX_LM22_Macrophages.M2; DWLS_LM22_Macrophages.M2; Epidish_LM22_Macrophages.M2",45,0.0397341553225078,"NR"

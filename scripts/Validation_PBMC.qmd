@@ -209,12 +209,23 @@ facs_gt_finotello = read.csv("output/PBMC_validation/facs_groundtruth_finotello.
 ## Step 7 — Benchmark heatmaps
 
 ```{r benchmark-finotello, message=FALSE, warning=FALSE}
+# Consensus baseline: for each cell type, the median across all its method-signature estimates
+cells_types <- multideconv:::compute.cell.types(deconv_finotello)[[1]][colnames(facs_gt_finotello)]
+n_estimates <- sapply(cells_types, ncol) # Number of estimates summarised per cell type
+n_estimates
+
+deconv_avg_finotello <- data.frame(lapply(cells_types, function(mat) matrixStats::rowMedians(as.matrix(mat))),
+                                   row.names = rownames(deconv_finotello), check.names = FALSE)
+colnames(deconv_avg_finotello) <- paste0("Median_", colnames(deconv_avg_finotello))
+
+# Subgroup heatmap with the consensus median as its last (bottom) row: the first columns are drawn at the bottom
+consensus_finotello <- setNames(deconv_avg_finotello, sub("^Median_", "Consensus_", colnames(deconv_avg_finotello)))
 invisible(compute.benchmark(
-    deconvolution = deconv_sub_finotello,
+    deconvolution = cbind(consensus_finotello, deconv_sub_finotello[rownames(consensus_finotello), ]),
     groundtruth   = facs_gt_finotello,
-    corr_type     = "spearman", scatter = FALSE, pval = 0.05,
+    corr_type     = "spearman", scatter = FALSE, pval = 1, # all correlations printed
     plot          = TRUE, file_name = "Finotello_Subgroups",
-    height = 5.5, width = 8)) # the heatmap is written to Results/; the returned matrix is not used
+    height = 5.8, width = 8)) # the heatmap is written to Results/; the returned matrix is not used
 
 invisible(compute.benchmark(
     deconvolution = deconv_finotello,
@@ -286,15 +297,7 @@ grid_sub$plot
 ## Averaging baseline vs subgroup estimate
 
 ```{r averaging-baseline, message=FALSE, warning=FALSE}
-# Consensus baseline: for each cell type, the median across all its method-signature estimates
-cells_types <- multideconv:::compute.cell.types(deconv_finotello)[[1]][colnames(facs_gt_finotello)]
-n_estimates <- sapply(cells_types, ncol) # Number of estimates summarised per cell type
-n_estimates
-
-deconv_avg_finotello <- data.frame(lapply(cells_types, function(mat) matrixStats::rowMedians(as.matrix(mat))),
-                                   row.names = rownames(deconv_finotello), check.names = FALSE)
-colnames(deconv_avg_finotello) <- paste0("Median_", colnames(deconv_avg_finotello))
-
+# Consensus baseline (deconv_avg_finotello, computed in benchmark-finotello)
 corr_avg_fino <- compute.benchmark(
   deconvolution = deconv_avg_finotello,
   groundtruth   = facs_gt_finotello,

@@ -3980,8 +3980,8 @@
       "RemoteHost": "api.github.com",
       "RemoteUsername": "VeraPancaldiLab",
       "RemoteRepo": "multideconv",
-      "RemoteRef": "main",
-      "RemoteSha": "c23e11a04e869974469cf16cbfef53c8d1bf6e56",
+      "RemoteRef": "d31e7fc229311bd385939ab2307c2fd083fbe151",
+      "RemoteSha": "d31e7fc229311bd385939ab2307c2fd083fbe151",
       "Remotes": "omnideconv/immunedeconv, omnideconv/omnideconv, omnideconv/DWLS, omnideconv/BayesPrism, omnideconv/MOMF, BisqueRNA=cozygene/bisque, bioc/DeconRNASeq, Deriv=url::https://cran.r-project.org/src/contrib/Archive/Deriv/Deriv_4.2.0.tar.gz",
       "Requirements": [
         "ADImpute",
@@ -4014,7 +4014,7 @@
         "tidyr",
         "utils"
       ],
-      "Hash": "fc186cf0cd9c568f1299a61befc18504"
+      "Hash": "3c5b9e46a1eeb926f0a19f280367240d"
     },
     "mvtnorm": {
       "Package": "mvtnorm",
